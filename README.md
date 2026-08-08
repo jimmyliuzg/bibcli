@@ -64,15 +64,17 @@ JSON by default (agent-friendly), `--pretty` for humans.
 
 ```bash
 bibcli search "the manager's path" --lib aclibrary --branch fremont
-# → [{title, author, record_id, formats, copies: [{branch, status, due}]}]
+# --branch = "available at branch" (STATUS facet): only titles w/ a CHECK SHELF copy there
+# → [{title, author, record_id, formats, call_number, availability: {status, total, available, copies: [{branch, code, call_number, due, status}]}}]
 
-bibcli status <record_id> --lib aclibrary
-# → per-branch availability
+bibcli status S163C2272584 --lib aclibrary
+# → per-branch availability for a record
 
 bibcli branches --lib aclibrary
 
-bibcli config add <lib> --host <host> [--resolver iii-webpac]
-bibcli config set-default <lib> [--branch <branch>]
+bibcli config add <lib> --host <host> [--display "Human Name"]
+bibcli config set-default <lib> --name <lib>
+bibcli config show
 
 # v2 (auth required):
 bibcli hold <record_id> --lib aclibrary --branch fremont
@@ -113,7 +115,7 @@ bibcli checkouts --lib aclibrary
 Proven end-to-end (see `docs/spike-bibliocommons-api.md`):
 
 - **Search:** `GET {host}/v2/search?query=Q&searchType={smart|title|author|subject|keyword}&size=N[&f_STATUS={BRANCH}]` → HTML, extract `<script type="application/json" data-iso-key="_0">`. Results at `/search/catalogSearch/results` (grouped `representative` + `manifestations`), bib metadata at `/entities/bibs/{id}/briefInfo`.
-- **Branch filter:** `f_STATUS={branch_code}` facet (STATUS facet maps `FRM`→Fremont, etc.). Availability also carries `branch.code`.
+- **Branch filter:** `f_STATUS={branch_code}` facet — **semantics: "currently available at branch"** (only titles with a CHECK SHELF copy there). Branch codes from `entities.libraries[{id}].branches` + STATUS facet (maps `FRM`→Fremont, etc.). Per-branch status for exact pick-up decisions lives in availability `copies[]`.
 - **Details:** `GET gateway.bibliocommons.com/v2/libraries/{lib}/bibs?metadataIds={id1,id2}`
 - **Availability:** `GET gateway.bibliocommons.com/v2/libraries/{lib}/bibs/{metadataId}/availability` — per-item branch, callNumber, dueDate, `AVAILABLE`/`UNAVAILABLE`, `libraryStatus`. Digital formats → `digitalFormats` + OverDrive `holdings`.
 - **Auth:** none needed for search/details/availability. Login (`{host}/user/login` → `X-Access-Token`/`X-Session-Id`) only for v2 holds/checkouts.

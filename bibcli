@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""bibcli — search, availability, branches for BiblioCommons libraries."""
+
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.parse
+
+import requests
+
+DEFAULT_CONFIG = {
+    "default_library": "aclibrary",
+    "default_branch": None,
+    "libraries": {
+        "aclibrary": {
+            "name": "Alameda County Library",
+            "host": "aclibrary.bibliocommons.com",
+        },
+        "sfpl": {
+            "name": "San Francisco Public Library",
+            "host": "sfpl.bibliocommons.com",
+        },
+    },
+}
+
+CONFIG_PATH = os.path.expanduser("~/.config/bibcli/libraries.json")
+SEARCH_TYPES = ("smart", "title", "author", "subject", "keyword")
+UA = "Mozilla/5.0 (X11; Linux x86_64) bibcli/0.1"
+
+
+def load_config():
+    config = json.loads(json.dumps(DEFAULT_CONFIG))
+    if os.path.exists(CONFIG_PATH):
+        with open(CONFIG_PATH) as fh:
+            user = json.load(fh)
+        for lib_name, lib in user.get("libraries", {}).items():
+            config["libraries"].setdefault(lib_name, {}).update(lib)
+        for key in ("default_library", "default_branch"):
+            if user.get(key):
+                config[key] = user[key]
+    return config
+
+
+def save_config(config):
+    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+    with open(CONFIG_PATH, "w") as fh:
+        json.dump(config, fh, indent=2)
+        fh.write("\n")
+
+
+def resolve_lib(config, name):
+    if name is None:
+        name = config.get("default_library") or "aclibrary"
+    lib = config["libraries"].get(name)
+    if lib is None:
+        raise SystemExit(f"error: unknown library '{name}'. configure with `bibcli config add`")
+    return name, lib
+
+
+def get_json(url, headers=None):
+    r = requests.get(url, headers={"User-Agent": UA, **(headers or {})}, timeout=20)
+    r.raise_for_status()
+    return r
+
+
+def iso_blob(site_host, path, params=None):
+    url = f"https://{site_host}{path}"
+    if params:
+        url = f"{url}?{urllib.parse.urlencode(params)}"
+    r = get_json(url)
+    m = re.search(
+        r'<script type="application/json" data-iso-key="_0">(.*?)</script>',
+        r.text,
+        re.S,
+    )
+    if not m:
+        raise SystemExit("error: no iso data blob in response")
+    return json.loads(m.group(1))
+
+
+def library_id(blob):
+    libs = blob.get("entities", {}).get("libraries", {})
+    return next(iter(libs), None)
+
+
+def branches(lib):
+    site_host = lib["host"]
+    blob = iso_blob(site_host, "/v2/search", {"query": "a", "searchType": "smart", "size": 1})
+    lid = library_id(blob)
+    if not lid:
+        return []
+    return blob["entities"]["libraries"][lid].get("branches", [])
+
+
+def normalize_branches(raw_branches):
+    out = []
+    for b in raw_branches:
+        out.append({"code": b.get("code"), "name": b.get("name")})
+    return out
+
+
+def match_branch(branch_list, want):
+    want = want.strip().lower()
+    for b in branch_list:
+        if b["code"].lower() == want or b["name"].lower() == want:
+            return b["code"]
+    for b in branch_list:
+        if b["name"].lower().startswith(want):
+            return b["code"]
+    raise SystemExit(f"error: unknown branch '{want}'. see `bibcli branches`")
+
+
+def bibs_batch(lib, metadata_ids):
+    if not metadata_ids:
+        return {}
+    url = (
+        f"https://gateway.bibliocommons.com/v2/libraries/{lib['name_key']}"
+        f"/bibs?metadataIds={','.join(metadata_ids)}"
+    )
+    r = get_json(url)
+    return r.json().get("entities", {}).get("bibs", {})
+
+
+def availability(lib, metadata_id):
+    url = (
+        f"https://gateway.bibliocommons.com/v2/libraries/{lib['name_key']}"
+        f"/bibs/{metadata_id}/availability"
+    )
+    r = get_json(url)
+    data = r.json()
+    agg = data.get("entities", {}).get("availabilities", {}).get(metadata_id, {})
+    items = data.get("entities", {}).get("bibItems", {})
+    copies = []
+    for item_id, it in sorted(items.items()):
+        branch = it.get("branch", {}) or {}
+        copies.append(
+            {
+                "branch": branch.get("name"),
+                "code": branch.get("code"),
+                "call_number": it.get("callNumber"),
+                "due": it.get("dueDate"),
+                "status": it.get("availability", {}).get("libraryStatus"),
+            }
+        )
+    result = {
+        "status": agg.get("status"),
+        "total": agg.get("totalCopies"),
+        "available": agg.get("availableCopies"),
+        "held": agg.get("heldCopies"),
+        "copies": copies,
+        "digital": [d.get("name") for d in data.get("availability", {}).get("digitalFormats", [])],
+    }
+    return result
+
+
+def cmd_search(args, config):
+    name, lib = resolve_lib(config, args.lib)
+    lib["name_key"] = name
+    params = {
+        "query": args.query,
+        "searchType": args.search_type,
+        "size": args.size,
+    }
+    if args.branch:
+        branches_raw = branches(lib)
+        code = match_branch(normalize_branches(branches_raw), args.branch)
+        params["f_STATUS"] = code
+    blob = iso_blob(lib["host"], "/v2/search", params)
+    cs = blob.get("search", {}).get("catalogSearch", {})
+    results = cs.get("results", [])
+    bibs = blob.get("entities", {}).get("bibs", {})
+    out_results = []
+    for group in results:
+        rid = group.get("representative")
+        if not rid:
+            continue
+        bib = bibs.get(rid, {})
+        brief = bib.get("briefInfo", {})
+        item = {
+            "record_id": rid,
+            "title": brief.get("title"),
+            "subtitle": brief.get("subtitle"),
+            "authors": brief.get("authors"),
+            "format": brief.get("format"),
+            "super_formats": brief.get("superFormats"),
+            "call_number": brief.get("callNumber"),
+        }
+        if not args.no_availability:
+            item["availability"] = availability(lib, rid)
+        out_results.append(item)
+    return {
+        "library": name,
+        "query": args.query,
+        "search_type": args.search_type,
+        "branch": params.get("f_STATUS"),
+        "pagination": cs.get("pagination"),
+        "count": len(out_results),
+        "results": out_results,
+    }
+
+
+def cmd_status(args, config):
+    name, lib = resolve_lib(config, args.lib)
+    lib["name_key"] = name
+    return {"library": name, "record_id": args.record, "availability": availability(lib, args.record)}
+
+
+def cmd_branches(args, config):
+    name, lib = resolve_lib(config, args.lib)
+    lib["name_key"] = name
+    return {"library": name, "branches": normalize_branches(branches(lib))}
+
+
+def cmd_config(args, config):
+    if args.action == "show":
+        return config
+    if args.action == "add":
+        if not args.name:
+            raise SystemExit("error: config add needs NAME and --host")
+        entry = {"name": args.host, "host": args.host}
+        if args.display:
+            entry["name"] = args.display
+        config["libraries"][args.name] = entry
+        save_config(config)
+        return {"ok": True, "added": args.name, "config_path": CONFIG_PATH}
+    if args.action == "set-default":
+        if args.name not in config["libraries"]:
+            raise SystemExit(f"error: unknown library '{args.name}'")
+        config["default_library"] = args.name
+        save_config(config)
+        return {"ok": True, "default_library": args.name}
+    raise SystemExit("error: unknown config action")
+
+
+def emit(data, pretty):
+    print(json.dumps(data, indent=2 if pretty else None))
+
+
+def main(argv=None):
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--lib", help="library key (default: config default)")
+    common.add_argument("--pretty", action="store_true", help="human-readable JSON")
+    parser = argparse.ArgumentParser(prog="bibcli", description="BiblioCommons library catalog CLI", parents=[common])
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_search = sub.add_parser("search", parents=[common], help="search the catalog")
+    p_search.add_argument("query")
+    p_search.add_argument("--search-type", choices=SEARCH_TYPES, default="smart")
+    p_search.add_argument("--branch", help="filter by branch name or code")
+    p_search.add_argument("--size", type=int, default=10)
+    p_search.add_argument("--no-availability", action="store_true")
+    p_search.set_defaults(func=cmd_search)
+
+    p_status = sub.add_parser("status", parents=[common], help="availability for a record")
+    p_status.add_argument("record", help="record/metadata id, e.g. S163C2272584")
+    p_status.set_defaults(func=cmd_status)
+
+    p_branches = sub.add_parser("branches", parents=[common], help="list branches")
+    p_branches.set_defaults(func=cmd_branches)
+
+    p_config = sub.add_parser("config", parents=[common], help="manage library registry")
+    p_config.add_argument("action", choices=["show", "add", "set-default"])
+    p_config.add_argument("name", nargs="?")
+    p_config.add_argument("--host")
+    p_config.add_argument("--display", help="human name for the library")
+    p_config.set_defaults(func=cmd_config)
+
+    args = parser.parse_args(argv)
+    config = load_config()
+    try:
+        result = args.func(args, config)
+    except requests.exceptions.HTTPError as e:
+        raise SystemExit(f"error: HTTP {e.response.status_code} from {e.response.url}")
+    except requests.exceptions.RequestException as e:
+        raise SystemExit(f"error: {e}")
+    emit(result, args.pretty)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
