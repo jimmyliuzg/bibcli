@@ -145,14 +145,15 @@ https://{host}/search~S{scope}/?searchtype=X&searcharg={query}&searchscope={bran
 - ~~BiblioCommons availability endpoint~~ → **RESOLVED** in spike: `gateway.bibliocommons.com/v2/libraries/{lib}/bibs/{id}/availability`, public.
 - Pagination: search `pagination` supports `page`; verify `page` URL param (`size` + page beyond 1).
 - Holds require auth (login flow) — defer to Phase 5.
+- Smart-search noise at rank ≥2 (fuzzy matches, transliterated editions) — exact match ranks #1; `--search-type title` is precise. Consider `--format`/`--super-format` filter in a later phase.
 
 ## Implementation Plan
 
 **Phase 1 — Spike** ✅ (this sprint): BiblioCommons availability endpoint found + cross-library verified. Notes: `docs/spike-bibliocommons-api.md`.
 
-**Phase 2 — Core CLI**: Python (stdlib + requests), `~/bin/bibcli` standalone script, config registry, `search`/`status`/`branches` via BiblioCommons backend.
+**Phase 2 — Core CLI** ✅: Python (stdlib + requests), `~/bin/bibcli` standalone script, config registry, `search`/`status`/`branches` via BiblioCommons backend. Smoke tests in `tests/smoke.sh`.
 
-**Phase 3 — Verify against AC reality**: The Manager's Path at Fremont must reproduce the thread's result (checked out, due Aug 18).
+**Phase 3 — Verify against AC reality** ✅: The Manager's Path @ Fremont reproduces thread's result (checked out, due Aug 18). ISBN/author/multi-format/digital/AVAILABLE paths verified. Notes: `docs/phase3-verification.md`. Known quirk: smart-search noise at rank ≥2 (use `--search-type title` for precision); status codes incl. `CHECK SHELF`/`ON HOLDSHELF`/`Checked out`.
 
 **Phase 4 — Agent skill**: thin `library-search` SKILL.md for Hermes/opencode.
 
