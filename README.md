@@ -20,6 +20,7 @@ JSON by default, so agents can call it and reason over the result. `--pretty` fo
 - **Digital formats** — e-book / e-audiobook surface with provider links (e.g. OverDrive)
 - **Multi-library** — one config entry per library; defaults ship for Alameda County (AC Library) and San Francisco (SFPL)
 - **Agent-friendly** — stable JSON output, no interactive prompts, no auth
+- **Holds & checkouts** — list, place, cancel, and renew with a library card (session cached locally, PIN never stored)
 
 ## Requirements
 
@@ -100,6 +101,39 @@ bibcli branches
 }
 ```
 
+## Account commands
+
+Place holds, list checkouts/holds, renew, and cancel — needs a library card.
+
+```bash
+# creds via env (card barcode + PIN). Session + account id cached locally.
+export BIBLI_BARCODE="1234567890"
+export BIBLI_PIN="0000"
+bibcli login --lib aclibrary
+
+bibcli checkouts --lib aclibrary          # current checkouts + due dates
+bibcli renew 1001,1002 --lib aclibrary    # renew by checkout id
+bibcli holds --lib aclibrary              # current holds
+bibcli hold S163C2272584 --branch FRM --lib aclibrary   # place a hold
+bibcli cancel 5001,5002 --lib aclibrary   # cancel holds by id
+bibcli logout --lib aclibrary             # clear cached session
+```
+
+How it works:
+
+| Step | Endpoint |
+|---|---|
+| Login | `GET {host}/user/login` → grab `authenticity_token` from HTML → `POST {host}/user/login` with barcode/PIN |
+| Session | `bc_access_token` + `session_id` cookies, sent as `X-Access-Token` / `X-Session-Id` headers |
+| Account id | `GET gateway…/v2/libraries/{lib}/accounts/me` |
+| Checkouts | `GET …/checkouts?accountId=…` |
+| Renew | `POST …/checkouts/renewal` body `{accountId, checkoutIds}` |
+| Holds | `GET …/holds?accountId=…` |
+| Place hold | `POST …/holds` body `{accountId, metadataId, materialType, materialParams:{branchId}}` |
+| Cancel holds | `DELETE …/holds` body `{accountId, holdIds}` |
+
+Session is cached in `~/.config/bibcli/session.json` (chmod 600). PIN is never stored or logged. On 401/403 the session is re-fetched automatically.
+
 ## Configuration
 
 `bibcli` reads `~/.config/bibcli/libraries.json`. First run uses built-in defaults; `config` commands write the file for you.
@@ -145,7 +179,7 @@ No session, no cookies, no auth for any of it. Availability reflects live circul
 
 - [x] Search, status, branches, config
 - [x] Multi-library (BiblioCommons platform)
-- [ ] Holds & checkouts (requires library-card login)
+- [x] Holds & checkouts (library-card login)
 - [ ] Pagination for deep result sets
 - [ ] `--format` filter (book / e-book / audiobook / DVD)
 

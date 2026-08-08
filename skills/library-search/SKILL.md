@@ -1,0 +1,112 @@
+---
+name: library-search
+description: Search library catalogs and check availability (and, with credentials, holds and checkouts) via the bibcli tool. Use whenever the user asks to find a book/title at a library, check whether something is available at a branch, list a library's branches, or manage their holds/checkouts. Harness-agnostic — any agent that can run a shell command can use it.
+---
+
+# Library Search (`bibcli`)
+
+`bibcli` queries BiblioCommons library catalogs and returns **JSON** — no scraping, no auth for search/availability. Run it in the shell; reason over the JSON output.
+
+## Install
+
+```bash
+ln -s /path/to/bibcli ~/bin/bibcli
+pip install requests
+```
+
+## Commands
+
+```bash
+# Search (JSON out). Exact match is always the first result.
+bibcli search "the manager's path" --lib aclibrary
+
+# Only titles with an available copy at a branch (branch = name or code)
+bibcli search "dune" --lib aclibrary --branch fremont
+
+# Exact-title search (no fuzzy matches at rank 2+)
+bibcli search "thinking, fast and slow" --search-type title
+
+# Availability for a specific record
+bibcli status S163C2272584 --lib aclibrary
+
+# List branches (codes + names)
+bibcli branches --lib aclibrary
+
+# Human-readable instead of JSON
+bibcli search "atomic habits" --pretty
+
+# Options: --lib (default from config), --size N, --no-availability,
+#          --search-type smart|title|author|subject|keyword
+```
+
+Supported libraries (default config): `aclibrary` (Alameda County), `sfpl` (San Francisco).
+Add more: `bibcli config add <name> --host <yourlib>.bibliocommons.com --display "Name"`.
+Without `--lib`, uses the configured default.
+
+## Interpreting the JSON
+
+```json
+{
+  "results": [
+    {
+      "record_id": "S163C2272584",
+      "title": "The Manager's Path",
+      "authors": ["Fournier, Camille"],
+      "call_number": "658.3044 FOURNIER",
+      "format": "BK",
+      "availability": {
+        "status": "UNAVAILABLE",
+        "total": 4,
+        "available": 0,
+        "copies": [
+          {"branch": "Fremont", "code": "FRM", "call_number": "…", "due": "2026-08-18", "status": "Checked out"}
+        ],
+        "digital": ["OVERDRIVE_LISTEN"]
+      }
+    }
+  ]
+}
+```
+
+### Status codes
+
+| `status` | Meaning |
+|---|---|
+| `CHECK SHELF` | available now, no due date |
+| `Checked out` | on loan, `due` = return date |
+| `ON HOLDSHELF` | held for a patron, not counted in `available` |
+| availability `status` | `AVAILABLE` / `UNAVAILABLE` (aggregate across copies) |
+
+To answer "can I get this today at branch X": find the record, then check its
+`availability.copies[]` for an entry where `code == X` and `status == "CHECK SHELF"`.
+
+### Tips
+
+- **First result is usually the match.** `smart` search can add fuzzy matches at rank ≥2 (e.g. a loosely-related title after the exact one). Use `--search-type title` for precision.
+- `--branch` filters search to titles with an available copy at that branch — not "all items at this branch".
+- Digital/e-book availability appears under `availability.digital` (e.g. `OVERDRIVE_LISTEN`).
+- If a search returns nothing, try author, then `--search-type keyword`, then retitle.
+
+## Account commands (holds & checkouts)
+
+Requires library-card credentials. Set once:
+
+```bash
+export BIBLI_BARCODE="your-barcode"
+export BIBLI_PIN="your-pin"
+```
+
+```bash
+bibcli login --lib aclibrary             # one-time auth, session cached
+bibcli checkouts --lib aclibrary         # current checkouts
+bibcli holds --lib aclibrary             # current holds (status, position)
+bibcli hold S163C2272584 --branch FRM --lib aclibrary   # place a hold
+bibcli cancel 12345,12346 --lib aclibrary               # cancel hold(s)
+bibcli renew 67890,67891 --lib aclibrary                # renew checkout(s)
+bibcli logout --lib aclibrary            # clear cached session token
+```
+
+Credentials are read from environment variables only — never stored in config.
+Session tokens are cached in `~/.config/bibcli/` with restricted permissions.
+
+Never ask the user to paste their library PIN into a shared channel. Use env vars locally.

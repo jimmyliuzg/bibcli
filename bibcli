@@ -26,6 +26,7 @@ DEFAULT_CONFIG = {
 }
 
 CONFIG_PATH = os.path.expanduser("~/.config/bibcli/libraries.json")
+SESSION_PATH = os.path.expanduser("~/.config/bibcli/session.json")
 SEARCH_TYPES = ("smart", "title", "author", "subject", "keyword")
 UA = "Mozilla/5.0 (X11; Linux x86_64) bibcli/0.1"
 
@@ -207,6 +208,211 @@ def cmd_status(args, config):
     return {"library": name, "record_id": args.record, "availability": availability(lib, args.record)}
 
 
+def _load_sessions():
+    if not os.path.exists(SESSION_PATH):
+        return {}
+    try:
+        with open(SESSION_PATH) as fh:
+            return json.load(fh)
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _save_sessions(sessions):
+    os.makedirs(os.path.dirname(SESSION_PATH), exist_ok=True)
+    fd = os.open(SESSION_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(sessions, fh, indent=2)
+
+
+def _login(lib):
+    """Log in via the HTML form, cache cookies + account id. Returns session dict."""
+    host = lib["host"]
+    login_url = f"https://{host}/user/login"
+    session = requests.Session()
+    session.headers["User-Agent"] = UA
+    r = session.get(login_url, params={"destination": "x"}, timeout=20)
+    r.raise_for_status()
+    m = re.search(r'name="authenticity_token"[^>]*value="([^"]+)"', r.text)
+    if not m:
+        raise SystemExit(f"error: could not find login form at {login_url}")
+    token = m.group(1)
+    barcode = os.environ.get("BIBLI_BARCODE")
+    pin = os.environ.get("BIBLI_PIN")
+    if not barcode or not pin:
+        raise SystemExit("error: account commands need BIBLI_BARCODE and BIBLI_PIN env vars (library card # and PIN)")
+    r = session.post(
+        login_url,
+        params={"destination": "x"},
+        data={"authenticity_token": token, "name": barcode, "user_pin": pin},
+        timeout=20,
+    )
+    r.raise_for_status()
+    access = session.cookies.get("bc_access_token")
+    sid = session.cookies.get("session_id")
+    if not access or not sid:
+        raise SystemExit("error: login failed — wrong barcode/PIN or captcha")
+    account_id = None
+    try:
+        me = session.get(
+            f"https://gateway.bibliocommons.com/v2/libraries/{lib['name_key']}/accounts/me",
+            headers={"X-Access-Token": access, "X-Session-Id": sid},
+            timeout=20,
+        )
+        if me.ok:
+            account_id = me.json().get("id")
+    except requests.RequestException:
+        pass
+    if account_id is None:
+        try:
+            account_id = int(sid.split("-")[-1]) + 1
+        except (ValueError, IndexError):
+            account_id = None
+    entry = {"host": host, "access_token": access, "session_id": sid, "account_id": account_id}
+    sessions = _load_sessions()
+    sessions[lib["name_key"]] = entry
+    _save_sessions(sessions)
+    return entry
+
+
+def _session(lib):
+    entry = _load_sessions().get(lib["name_key"])
+    if entry and entry.get("access_token") and entry.get("session_id"):
+        return entry
+    return _login(lib)
+
+
+def _gateway(lib, method, path, **kwargs):
+    entry = _session(lib)
+    headers = {
+        "User-Agent": UA,
+        "X-Access-Token": entry["access_token"],
+        "X-Session-Id": entry["session_id"],
+    }
+    url = f"https://gateway.bibliocommons.com/v2/libraries/{lib['name_key']}{path}"
+    r = requests.request(method, url, headers=headers, timeout=20, **kwargs)
+    if r.status_code in (401, 403):
+        _save_sessions({k: v for k, v in _load_sessions().items() if k != lib["name_key"]})
+        entry = _login(lib)
+        headers["X-Access-Token"] = entry["access_token"]
+        headers["X-Session-Id"] = entry["session_id"]
+        r = requests.request(method, url, headers=headers, timeout=20, **kwargs)
+    r.raise_for_status()
+    return r
+
+
+def _join_ids(arg):
+    ids = [x.strip() for x in (arg or "").split(",") if x.strip()]
+    if not ids:
+        raise SystemExit("error: at least one id required (comma-separated)")
+    return ids
+
+
+def cmd_login(args, config):
+    name, lib = resolve_lib(config, args.lib)
+    lib["name_key"] = name
+    entry = _login(lib)
+    return {"library": name, "ok": True, "account_id": entry["account_id"]}
+
+
+def cmd_logout(args, config):
+    name, _ = resolve_lib(config, args.lib)
+    sessions = _load_sessions()
+    sessions.pop(name, None)
+    _save_sessions(sessions)
+    return {"library": name, "ok": True}
+
+
+def cmd_checkouts(args, config):
+    name, lib = resolve_lib(config, args.lib)
+    lib["name_key"] = name
+    entry = _session(lib)
+    r = _gateway(lib, "GET", "/checkouts", params={"accountId": entry["account_id"]})
+    entities = r.json().get("entities", {})
+    checkouts = entities.get("checkouts", {})
+    bibs = entities.get("bibs", {})
+    out = []
+    for cid, item in sorted(checkouts.items()):
+        bib = bibs.get(item.get("metadataId"), {}).get("briefInfo", {})
+        out.append({
+            "checkout_id": item.get("checkoutId") or cid,
+            "metadata_id": item.get("metadataId"),
+            "title": bib.get("title"),
+            "subtitle": bib.get("subtitle"),
+            "format": bib.get("format"),
+            "due": item.get("dueDate"),
+            "renewable": item.get("renewable"),
+        })
+    return {"library": name, "count": len(out), "checkouts": out}
+
+
+def cmd_renew(args, config):
+    name, lib = resolve_lib(config, args.lib)
+    lib["name_key"] = name
+    entry = _session(lib)
+    r = _gateway(
+        lib,
+        "POST",
+        "/checkouts/renewal",
+        json={"accountId": entry["account_id"], "checkoutIds": _join_ids(args.ids)},
+    )
+    return {"library": name, "renewed": _join_ids(args.ids), "response": r.json()}
+
+
+def cmd_holds(args, config):
+    name, lib = resolve_lib(config, args.lib)
+    lib["name_key"] = name
+    entry = _session(lib)
+    r = _gateway(lib, "GET", "/holds", params={"accountId": entry["account_id"]})
+    entities = r.json().get("entities", {})
+    holds = entities.get("holds", {})
+    bibs = entities.get("bibs", {})
+    out = []
+    for hid, item in sorted(holds.items()):
+        bib = bibs.get(item.get("metadataId"), {}).get("briefInfo", {})
+        out.append({
+            "hold_id": item.get("holdId") or hid,
+            "metadata_id": item.get("metadataId"),
+            "title": bib.get("title"),
+            "format": bib.get("format"),
+            "status": item.get("status"),
+            "pickup_branch": item.get("pickupBranchCode"),
+            "position": item.get("position"),
+        })
+    return {"library": name, "count": len(out), "holds": out}
+
+
+def cmd_hold(args, config):
+    name, lib = resolve_lib(config, args.lib)
+    lib["name_key"] = name
+    entry = _session(lib)
+    if not args.branch:
+        raise SystemExit("error: hold requires --branch <code> (pickup location)")
+    code = match_branch(normalize_branches(branches(lib)), args.branch)
+    body = {
+        "accountId": entry["account_id"],
+        "metadataId": args.record,
+        "materialType": args.material_type,
+        "enableSingleClickHolds": False,
+        "materialParams": {"branchId": code, "errorMessageLocale": "en-US"},
+    }
+    r = _gateway(lib, "POST", "/holds", json=body)
+    return {"library": name, "record_id": args.record, "pickup": code, "response": r.json()}
+
+
+def cmd_hold_cancel(args, config):
+    name, lib = resolve_lib(config, args.lib)
+    lib["name_key"] = name
+    entry = _session(lib)
+    r = _gateway(
+        lib,
+        "DELETE",
+        "/holds",
+        json={"accountId": entry["account_id"], "holdIds": _join_ids(args.ids)},
+    )
+    return {"library": name, "cancelled": _join_ids(args.ids), "response": r.json()}
+
+
 def cmd_branches(args, config):
     name, lib = resolve_lib(config, args.lib)
     lib["name_key"] = name
@@ -266,6 +472,34 @@ def main(argv=None):
     p_config.add_argument("--host")
     p_config.add_argument("--display", help="human name for the library")
     p_config.set_defaults(func=cmd_config)
+
+    acc = argparse.ArgumentParser(add_help=False)
+
+    p_login = sub.add_parser("login", parents=[common], help="store session for account commands (env: BIBLI_BARCODE, BIBLI_PIN)")
+    p_login.set_defaults(func=cmd_login)
+
+    p_logout = sub.add_parser("logout", parents=[common], help="clear cached session")
+    p_logout.set_defaults(func=cmd_logout)
+
+    p_checkouts = sub.add_parser("checkouts", parents=[common, acc], help="list current checkouts")
+    p_checkouts.set_defaults(func=cmd_checkouts)
+
+    p_renew = sub.add_parser("renew", parents=[common, acc], help="renew checkouts by id")
+    p_renew.add_argument("ids", help="comma-separated checkout ids")
+    p_renew.set_defaults(func=cmd_renew)
+
+    p_holds = sub.add_parser("holds", parents=[common, acc], help="list current holds")
+    p_holds.set_defaults(func=cmd_holds)
+
+    p_hold = sub.add_parser("hold", parents=[common, acc], help="place a hold on a record")
+    p_hold.add_argument("record", help="record/metadata id, e.g. S163C2272584")
+    p_hold.add_argument("--branch", help="pickup branch name or code")
+    p_hold.add_argument("--material-type", choices=["PHYSICAL", "DIGITAL"], default="PHYSICAL")
+    p_hold.set_defaults(func=cmd_hold)
+
+    p_cancel = sub.add_parser("cancel", parents=[common, acc], help="cancel holds by id")
+    p_cancel.add_argument("ids", help="comma-separated hold ids")
+    p_cancel.set_defaults(func=cmd_hold_cancel)
 
     args = parser.parse_args(argv)
     config = load_config()
