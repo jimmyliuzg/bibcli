@@ -3,7 +3,7 @@
 > Library catalog CLI — search, availability, and holds from your terminal. Works with AC Library (Alameda County) and any other BiblioCommons library.
 
 **Project:** `bibcli`
-**Status:** design + spike (availability endpoint TBD)
+**Status:** design + spike done — BiblioCommons JSON API confirmed (no auth)
 **Created:** 2026-08-08
 
 ---
@@ -39,27 +39,24 @@ Empirical findings from the thread:
 
 **Core insight:** BiblioCommons and III WebPAC are not competing strategies — they are **layers**.
 
-- BiblioCommons is a **platform** (`{library}.bibliocommons.com`) shared by hundreds of libraries. One generic backend covers AC Library + every other BiblioCommons library (SFPL, SJPL, LAPL, ...). Host is the only per-library difference.
-- III WebPAC is an **AC-Library-specific availability resolver** (its underlying Sierra ILS).
+- BiblioCommons is a **platform** (`{library}.bibliocommons.com` + `gateway.bibliocommons.com`) shared by hundreds of libraries. One generic backend covers AC Library + every other BiblioCommons library (SFPL, SJPL, LAPL, ...). Host is the only per-library difference.
+- III WebPAC is an **AC-Library-specific ILS** (Sierra). Now **optional** — the BiblioCommons gateway JSON API already returns per-branch availability (spike verified). WebPAC stays as a fallback resolver only.
 
-So: one generic BiblioCommons backend, plus pluggable per-library availability resolvers.
+**Spike outcome (docs/spike-bibliocommons-api.md):** public, unauthenticated JSON API found. Search via SSR HTML + `data-iso-key` JSON blob; details + availability via `gateway.bibliocommons.com/v2/libraries/{lib}/...`. Cross-library verified on SFPL.
 
 ## Architecture
 
 ```
 bibcli
-├── backend: bibliocommons        # platform-generic: {lib}.bibliocommons.com
-│   ├── search                    # title/keyword/author/ISBN
-│   ├── record                    # details by record id
-│   ├── branches                  # canonical branch list
-│   └── availability              # per-branch status (JSON endpoint — spike pending)
-├── resolver: iii-webpac          # per-library adapter (AC today)
-│   ├── host + branch scope map
-│   └── real-time availability (DUE / CHECK SHELF / RECENTLY RETURNED)
-└── (future) resolver: z3950, sierra-rest
+├── backend: bibliocommons        # platform-generic (PRIMARY)
+│   ├── search                    # {lib}.bibliocommons.com/v2/search + ISO blob
+│   ├── record                    # gateway .../bibs?metadataIds=
+│   ├── branches                  # STATUS facet + availability branch codes
+│   └── availability              # gateway .../bibs/{id}/availability
+└── (fallback) resolver: iii-webpac  # AC Sierra ILS — only if gateway API breaks
 ```
 
-Rule: **most libraries only need the BiblioCommons backend.** AC Library additionally wires the `iii-webpac` resolver. Adding a new BiblioCommons library = one config entry.
+Rule: **one BiblioCommons backend serves every BiblioCommons library.** AC Library needs no special resolver today.
 
 ## CLI Surface
 
@@ -97,7 +94,8 @@ bibcli checkouts --lib aclibrary
       "resolver": {
         "type": "iii-webpac",
         "host": "alam1.aclibrary.org",
-        "branches": { "fremont": 15, "dublin": 4, "castro valley": 2 }
+        "branches": { "fremont": 15, "dublin": 4, "castro valley": 2 },
+        "note": "optional fallback; not needed while gateway API works"
       }
     },
     "sfpl": {
@@ -110,16 +108,19 @@ bibcli checkouts --lib aclibrary
 
 ## Backends
 
-### BiblioCommons (generic)
+### BiblioCommons (generic — primary)
 
-- Search forms documented by BiblioCommons: `GET {host}/search?t=smart&q=...` (t: `smart` keyword, title, author, subject, tag...).
-- Record pages embed a JSON config blob with branch codes + record metadata id, but availability is **async** — must reverse-engineer the XHR endpoint. This is the gating spike.
-- `python-bibliocommons` (PyPI) is a 2.6 kB stub — inspect for endpoint hints, not a foundation.
-- Old public API swagger: `api.bibliocommons.com` (Mermade/mashery) — check for legacy availability/record endpoints.
+Proven end-to-end (see `docs/spike-bibliocommons-api.md`):
 
-### III WebPAC resolver (AC-specific)
+- **Search:** `GET {host}/v2/search?query=Q&searchType={smart|title|author|subject|keyword}&size=N[&f_STATUS={BRANCH}]` → HTML, extract `<script type="application/json" data-iso-key="_0">`. Results at `/search/catalogSearch/results` (grouped `representative` + `manifestations`), bib metadata at `/entities/bibs/{id}/briefInfo`.
+- **Branch filter:** `f_STATUS={branch_code}` facet (STATUS facet maps `FRM`→Fremont, etc.). Availability also carries `branch.code`.
+- **Details:** `GET gateway.bibliocommons.com/v2/libraries/{lib}/bibs?metadataIds={id1,id2}`
+- **Availability:** `GET gateway.bibliocommons.com/v2/libraries/{lib}/bibs/{metadataId}/availability` — per-item branch, callNumber, dueDate, `AVAILABLE`/`UNAVAILABLE`, `libraryStatus`. Digital formats → `digitalFormats` + OverDrive `holdings`.
+- **Auth:** none needed for search/details/availability. Login (`{host}/user/login` → `X-Access-Token`/`X-Session-Id`) only for v2 holds/checkouts.
 
-URL pattern (standardized across III/Sierra libraries):
+### III WebPAC resolver (AC fallback)
+
+Kept as fallback only. URL pattern (standardized across III/Sierra libraries):
 
 ```
 https://{host}/search~S{scope}/?searchtype=X&searcharg={query}&searchscope={branch_id}&SORT=D
@@ -127,7 +128,7 @@ https://{host}/search~S{scope}/?searchtype=X&searcharg={query}&searchscope={bran
 
 - `searchtype`: X keyword, T title, A author, S subject, C call#, I ISBN
 - `searchscope`: branch id (15=Fremont, 30=all)
-- HTML with holdings table → parse with BeautifulSoup
+- HTML holdings table → parse with BeautifulSoup
 - Proven working in-thread (browser + scripted).
 
 ## Agent Integration
@@ -137,33 +138,27 @@ https://{host}/search~S{scope}/?searchtype=X&searcharg={query}&searchscope={bran
 - Thin skill wrapper (~20 lines SKILL.md): flags, default lib/branch, status-code semantics, `hold` availability.
 - No logic in the skill.
 
-## Open Questions / Spike
+## Open Questions
 
-Gating unknown — **the BiblioCommons availability JSON endpoint**:
-
-1. Capture HAR of a real BiblioCommons flow: search → record page → expand availability.
-2. Identify the XHR that returns per-branch status JSON.
-3. Confirm it works cross-library (same path on `sfpl.bibliocommons.com` vs `aclibrary.bibliocommons.com`).
-4. Check legacy `api.bibliocommons.com` swagger for a supported endpoint.
-5. Determine whether availability requires auth (the thread saw 500 w/o auth on `/api/v1/...`).
-
-Spike notes → `docs/spike-bibliocommons-api.md`.
+- ~~BiblioCommons availability endpoint~~ → **RESOLVED** in spike: `gateway.bibliocommons.com/v2/libraries/{lib}/bibs/{id}/availability`, public.
+- Pagination: search `pagination` supports `page`; verify `page` URL param (`size` + page beyond 1).
+- Holds require auth (login flow) — defer to Phase 5.
 
 ## Implementation Plan
 
-**Phase 1 — Spike** (this sprint): pin the BiblioCommons availability endpoint. Output: confirmed request shape + JSON schema.
+**Phase 1 — Spike** ✅ (this sprint): BiblioCommons availability endpoint found + cross-library verified. Notes: `docs/spike-bibliocommons-api.md`.
 
-**Phase 2 — Core CLI**: Python (stdlib + requests + bs4), `~/bin/bibcli` standalone script, config registry, `search`/`status`/`branches` via BiblioCommons backend.
+**Phase 2 — Core CLI**: Python (stdlib + requests), `~/bin/bibcli` standalone script, config registry, `search`/`status`/`branches` via BiblioCommons backend.
 
-**Phase 3 — AC resolver**: wire `iii-webpac` availability resolver for aclibrary. Verify against thread's known results (The Manager's Path at Fremont).
+**Phase 3 — Verify against AC reality**: The Manager's Path at Fremont must reproduce the thread's result (checked out, due Aug 18).
 
 **Phase 4 — Agent skill**: thin `library-search` SKILL.md for Hermes/opencode.
 
-**Phase 5 — Holds** (auth): session cookie login, place holds. Optional; needs library-card creds handling.
+**Phase 5 — Holds** (auth): login flow, place holds, checkouts. Needs library-card creds handling.
 
 ## Known Facts & Constraints
 
 - ACLibrary Z39.50 is dead externally. No Z39.50, PyZ3950, catmandu, yaz — wrong tool for patron-facing availability anyway (MARC ≠ live status).
-- WebPAC scraping works today; BiblioCommons JSON (once found) is cleaner + cross-library.
+- **BiblioCommons gateway JSON API is public and cross-library** — the clean path. III WebPAC scraping is fallback only.
 - Availability is the killer feature: "can I pick this up at Fremont today?"
 - Keep output stable JSON so agent tooling doesn't churn on backend changes.
