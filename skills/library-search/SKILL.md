@@ -26,6 +26,14 @@ bibcli search "dune" --lib aclibrary --branch fremont
 # Exact-title search (no fuzzy matches at rank 2+)
 bibcli search "thinking, fast and slow" --search-type title
 
+# Only e-books (friendly names: book, e-book, audiobook, e-audiobook, dvd, blu-ray,
+# graphic-novel, large-print, picture-book, board-book, easy-reader, magazine,
+# music, braille — or raw codes like BK, DVD, EBOOK)
+bibcli search "dune" --format ebook
+
+# Page 2 of results (10 per page; --size N controls page size)
+bibcli search "dune" --page 2
+
 # Availability for a specific record
 bibcli status S163C2272584 --lib aclibrary
 
@@ -35,8 +43,8 @@ bibcli branches --lib aclibrary
 # Human-readable instead of JSON
 bibcli search "atomic habits" --pretty
 
-# Options: --lib (default from config), --size N, --no-availability,
-#          --search-type smart|title|author|subject|keyword
+# Options: --lib (default from config), --size N, --page N, --no-availability,
+#          --format book|ebook|dvd|... , --search-type smart|title|author|subject|keyword
 ```
 
 Supported libraries (default config): `aclibrary` (Alameda County), `sfpl` (San Francisco).

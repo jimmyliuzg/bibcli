@@ -53,6 +53,15 @@ bibcli search "dune" --branch fremont
 # exact-mode search (no fuzzy matches)
 bibcli search "thinking, fast and slow" --search-type title
 
+# only e-books
+bibcli search "dune" --format ebook
+
+# only DVDs
+bibcli search "dune" --format DVD
+
+# page 2 of results
+bibcli search "dune" --page 2
+
 # per-branch availability for a specific record
 bibcli status S163C2272584 --pretty
 
@@ -67,6 +76,8 @@ bibcli branches
 | `--lib` | config default | library key (`aclibrary`, `sfpl`, ...) |
 | `--search-type` | `smart` | `smart`, `title`, `author`, `subject`, `keyword` |
 | `--branch` | — | branch name or code; filters to titles available there |
+| `--format` | — | format filter: `book`, `e-book`, `audiobook`, `e-audiobook`, `dvd`, `blu-ray`, `graphic-novel`, `large-print`, `picture-book`, `board-book`, `easy-reader`, `magazine`, `music`, `braille`, or a raw code (`BK`, `DVD`, `EBOOK`, ...) |
+| `--page` | `1` | results page (default 10 per page) |
 | `--size` | `10` | results per page |
 | `--no-availability` | off | skip availability lookups (faster bulk search) |
 | `--pretty` | off | indented human-readable JSON |
@@ -172,6 +183,8 @@ No session, no cookies, no auth for any of it. Availability reflects live circul
 ### Notes on search semantics
 
 - `--branch` maps to the catalog's **STATUS** facet: results are limited to titles with at least one `CHECK SHELF` copy at that branch.
+- `--format` maps to the **FORMAT** facet (`f_FORMAT`); accepts a friendly name or raw code.
+- `--page`/`--size` map to the search API's `page`/`limit` params (10/page by default).
 - Default `smart` search may include fuzzy matches at rank ≥2 (e.g. a query can surface a loosely-related title after the exact match). Use `--search-type title` for exact-title precision.
 - Availability counts are reported as the catalog provides them (`ON HOLDSHELF` copies are held for patrons and excluded from `available`).
 
@@ -180,8 +193,8 @@ No session, no cookies, no auth for any of it. Availability reflects live circul
 - [x] Search, status, branches, config
 - [x] Multi-library (BiblioCommons platform)
 - [x] Holds & checkouts (library-card login)
-- [ ] Pagination for deep result sets
-- [ ] `--format` filter (book / e-book / audiobook / DVD)
+- [x] Pagination for deep result sets
+- [x] `--format` filter (book / e-book / audiobook / DVD)
 
 ## License
 

@@ -113,15 +113,39 @@ def match_branch(branch_list, want):
     raise SystemExit(f"error: unknown branch '{want}'. see `bibcli branches`")
 
 
-def bibs_batch(lib, metadata_ids):
-    if not metadata_ids:
-        return {}
-    url = (
-        f"https://gateway.bibliocommons.com/v2/libraries/{lib['name_key']}"
-        f"/bibs?metadataIds={','.join(metadata_ids)}"
+FORMAT_NAMES = {
+    "book": "BK",
+    "e-book": "EBOOK",
+    "ebook": "EBOOK",
+    "audiobook": "AB",
+    "e-audiobook": "EAUDIOBOOK",
+    "dvd": "DVD",
+    "blu-ray": "BLURAY",
+    "bluray": "BLURAY",
+    "graphic-novel": "GRAPHIC_NOVEL",
+    "large-print": "LPRINT",
+    "picture-book": "PICTURE_BOOK",
+    "board-book": "BOARD_BK",
+    "easy-reader": "EASY_READER",
+    "magazine": "MAG",
+    "music": "MN",
+    "braille": "BR",
+}
+
+FORMAT_CODES = sorted(set(FORMAT_NAMES.values()))
+
+
+def match_format(want):
+    want = want.strip().lower().replace("_", "-")
+    if want in FORMAT_NAMES:
+        return FORMAT_NAMES[want]
+    up = want.upper()
+    if up in FORMAT_CODES:
+        return up
+    raise SystemExit(
+        f"error: unknown format '{want}'. try one of: "
+        f"{', '.join(FORMAT_NAMES)} or a code ({', '.join(FORMAT_CODES)})"
     )
-    r = get_json(url)
-    return r.json().get("entities", {}).get("bibs", {})
 
 
 def availability(lib, metadata_id):
@@ -162,12 +186,15 @@ def cmd_search(args, config):
     params = {
         "query": args.query,
         "searchType": args.search_type,
-        "size": args.size,
+        "limit": args.size,
+        "page": args.page,
     }
     if args.branch:
         branches_raw = branches(lib)
         code = match_branch(normalize_branches(branches_raw), args.branch)
         params["f_STATUS"] = code
+    if args.format:
+        params["f_FORMAT"] = match_format(args.format)
     blob = iso_blob(lib["host"], "/v2/search", params)
     cs = blob.get("search", {}).get("catalogSearch", {})
     results = cs.get("results", [])
@@ -196,6 +223,7 @@ def cmd_search(args, config):
         "query": args.query,
         "search_type": args.search_type,
         "branch": params.get("f_STATUS"),
+        "format": params.get("f_FORMAT"),
         "pagination": cs.get("pagination"),
         "count": len(out_results),
         "results": out_results,
@@ -425,9 +453,7 @@ def cmd_config(args, config):
     if args.action == "add":
         if not args.name:
             raise SystemExit("error: config add needs NAME and --host")
-        entry = {"name": args.host, "host": args.host}
-        if args.display:
-            entry["name"] = args.display
+        entry = {"name": args.display or args.name, "host": args.host}
         config["libraries"][args.name] = entry
         save_config(config)
         return {"ok": True, "added": args.name, "config_path": CONFIG_PATH}
@@ -455,6 +481,8 @@ def main(argv=None):
     p_search.add_argument("query")
     p_search.add_argument("--search-type", choices=SEARCH_TYPES, default="smart")
     p_search.add_argument("--branch", help="filter by branch name or code")
+    p_search.add_argument("--format", help="filter by format: book, e-book, audiobook, dvd, ...")
+    p_search.add_argument("--page", type=int, default=1)
     p_search.add_argument("--size", type=int, default=10)
     p_search.add_argument("--no-availability", action="store_true")
     p_search.set_defaults(func=cmd_search)
