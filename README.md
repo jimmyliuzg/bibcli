@@ -18,7 +18,7 @@ JSON by default, so agents can call it and reason over the result. `--pretty` fo
 - **Availability** — per-copy branch, call number, due date, and status (`CHECK SHELF` / `Checked out` / `ON HOLDSHELF`)
 - **Branch filter** — `--branch` shows only titles with an available copy at that branch
 - **Digital formats** — e-book / e-audiobook surface with provider links (e.g. OverDrive)
-- **Multi-library** — one config entry per library; defaults ship for Alameda County (AC Library) and San Francisco (SFPL)
+- **Multi-library** — one config entry per library; defaults ship for AC Library, SFPL, Boston Public, Chicago Public, Edmonton Public, Carnegie Library of Pittsburgh (Allegheny County), and Christchurch City Libraries
 - **Agent-friendly** — stable JSON output, no interactive prompts, no auth
 - **Holds & checkouts** — list, place, cancel, and renew with a library card (session cached locally, PIN never stored)
 
@@ -73,7 +73,7 @@ bibcli branches
 
 | Flag | Default | Description |
 |---|---|---|
-| `--lib` | config default | library key (`aclibrary`, `sfpl`, ...) |
+| `--lib` | config default | library key (`aclibrary`, `bpl`, `cpl`, `epl`, `christchurch`, `acl`, `sfpl`, ...) |
 | `--search-type` | `smart` | `smart`, `title`, `author`, `subject`, `keyword` |
 | `--branch` | — | branch name or code; filters to titles available there |
 | `--format` | — | format filter: `book`, `e-book`, `audiobook`, `e-audiobook`, `dvd`, `blu-ray`, `graphic-novel`, `large-print`, `picture-book`, `board-book`, `easy-reader`, `magazine`, `music`, `braille`, or a raw code (`BK`, `DVD`, `EBOOK`, ...) |
@@ -88,24 +88,30 @@ bibcli branches
 {
   "library": "aclibrary",
   "query": "atomic habits",
-  "pagination": {"count": 6, "page": 1, "pages": 1},
+  "search_type": "smart",
+  "branch": null,
+  "format": null,
+  "pagination": {"count": 6, "limit": 10, "page": 1, "pages": 1},
+  "count": 6,
   "results": [
     {
-      "record_id": "S163C2272584",
-      "title": "The Manager's Path",
-      "authors": ["Fournier, Camille"],
+      "record_id": "S163C2296785",
+      "title": "Atomic Habits",
+      "subtitle": "Tiny Changes, Remarkable Results : An Easy & Proven Way to Build Good Habits & Break Bad Ones",
+      "authors": ["Clear, James"],
       "format": "BK",
-      "call_number": "658.3044 FOURNIER",
+      "super_formats": ["BOOKS", "MODERN_FORMATS"],
+      "call_number": "155.24 CLEAR",
       "availability": {
         "status": "UNAVAILABLE",
-        "total": 4,
+        "total": 38,
         "available": 0,
-        "held": 0,
+        "held": 18,
         "copies": [
-          {"branch": "Fremont", "code": "FRM", "call_number": "658.3044 FOURNIER",
-           "due": "2026-08-18", "status": "Checked out"}
+          {"branch": "Fremont", "code": "FRM", "call_number": "155.24 CLEAR",
+           "due": "2025-02-19", "status": "Checked out"}
         ],
-        "digital": ["OVERDRIVE_LISTEN"]
+        "digital": []
       }
     }
   ]
@@ -159,8 +165,13 @@ bibcli config show
 {
   "default_library": "aclibrary",
   "libraries": {
-    "aclibrary": {"name": "Alameda County Library", "host": "aclibrary.bibliocommons.com"},
-    "sfpl":    {"name": "San Francisco Public Library", "host": "sfpl.bibliocommons.com"}
+    "aclibrary":     {"name": "Alameda County Library", "host": "aclibrary.bibliocommons.com"},
+    "acl":           {"name": "Allegheny County Libraries (Carnegie Library of Pittsburgh)", "host": "acl.bibliocommons.com"},
+    "bpl":           {"name": "Boston Public Library", "host": "bpl.bibliocommons.com"},
+    "christchurch":  {"name": "Christchurch City Libraries", "host": "christchurch.bibliocommons.com"},
+    "cpl":           {"name": "Chicago Public Library", "host": "chipublib.bibliocommons.com"},
+    "epl":           {"name": "Edmonton Public Library", "host": "epl.bibliocommons.com"},
+    "sfpl":          {"name": "San Francisco Public Library", "host": "sfpl.bibliocommons.com"}
   }
 }
 ```

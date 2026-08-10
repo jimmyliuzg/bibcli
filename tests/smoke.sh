@@ -49,6 +49,17 @@ assert d['library']=='sfpl'
 print('ok: sfpl', d['count'], 'results,', d['results'][0]['title'])
 "
 
+echo "== all bundled libraries reachable =="
+for lib in aclibrary acl bpl christchurch cpl epl sfpl; do
+    "$BIN" search dune --lib "$lib" --size 1 --no-availability | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+assert d['library']=='$lib'
+assert d['pagination']['count'] >= 1
+print('ok: $lib', d['pagination']['count'], 'results')
+"
+done
+
 echo "== pagination (page 2 differs) =="
 p1=$("$BIN" search dune --size 5 --no-availability | python3 -c "
 import json,sys

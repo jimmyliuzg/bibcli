@@ -46,7 +46,7 @@ bibcli branches --lib aclibrary
 #          --format book|ebook|dvd|... , --search-type smart|title|author|subject|keyword
 ```
 
-Supported libraries (default config): `aclibrary` (Alameda County), `sfpl` (San Francisco).
+Supported libraries (default config): `aclibrary` (Alameda County), `acl` (Allegheny County / Carnegie Library of Pittsburgh), `bpl` (Boston), `christchurch` (Christchurch City Libraries), `cpl` (Chicago), `epl` (Edmonton), `sfpl` (San Francisco).
 Add more: `bibcli config add <name> --host <yourlib>.bibliocommons.com --display "Name"`.
 Without `--lib`, uses the configured default.
 
@@ -108,6 +108,7 @@ bibcli search "dune" --lib aclibrary | jq -r '.results[] | "\(.title) | \(.avail
 | `CHECK SHELF` | available now, no due date |
 | `Checked out` | on loan, `due` = return date |
 | `ON HOLDSHELF` | held for a patron, not counted in `available` |
+| `IN TRANSIT` | being moved between branches (not available) |
 | availability `status` | `AVAILABLE` / `UNAVAILABLE` (aggregate across copies) |
 
 To answer "can I get this today at branch X": find the record, then check its

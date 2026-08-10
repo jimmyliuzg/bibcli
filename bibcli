@@ -18,6 +18,26 @@ DEFAULT_CONFIG = {
             "name": "Alameda County Library",
             "host": "aclibrary.bibliocommons.com",
         },
+        "acl": {
+            "name": "Allegheny County Libraries",
+            "host": "acl.bibliocommons.com",
+        },
+        "bpl": {
+            "name": "Boston Public Library",
+            "host": "bpl.bibliocommons.com",
+        },
+        "christchurch": {
+            "name": "Christchurch City Libraries",
+            "host": "christchurch.bibliocommons.com",
+        },
+        "cpl": {
+            "name": "Chicago Public Library",
+            "host": "chipublib.bibliocommons.com",
+        },
+        "epl": {
+            "name": "Edmonton Public Library",
+            "host": "epl.bibliocommons.com",
+        },
         "sfpl": {
             "name": "San Francisco Public Library",
             "host": "sfpl.bibliocommons.com",
