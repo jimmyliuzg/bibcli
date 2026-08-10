@@ -16,6 +16,8 @@ pip install requests
 
 ## Commands
 
+**Do NOT use `--pretty` in scripts or agent workflows.** It outputs human-readable text that is harder to parse programmatically. Always use the default JSON output and parse with `jq`, `python -c`, or similar.
+
 ```bash
 # Search (JSON out). Exact match is always the first result.
 bibcli search "the manager's path" --lib aclibrary
@@ -40,9 +42,6 @@ bibcli status S163C2272584 --lib aclibrary
 # List branches (codes + names)
 bibcli branches --lib aclibrary
 
-# Human-readable instead of JSON
-bibcli search "atomic habits" --pretty
-
 # Options: --lib (default from config), --size N, --page N, --no-availability,
 #          --format book|ebook|dvd|... , --search-type smart|title|author|subject|keyword
 ```
@@ -50,6 +49,32 @@ bibcli search "atomic habits" --pretty
 Supported libraries (default config): `aclibrary` (Alameda County), `sfpl` (San Francisco).
 Add more: `bibcli config add <name> --host <yourlib>.bibliocommons.com --display "Name"`.
 Without `--lib`, uses the configured default.
+
+## Parsing JSON output
+
+Always parse the JSON programmatically. Do not read raw JSON output with your eyes.
+
+```bash
+# Quick one-liner: availability summary for a title
+bibcli search "dune" --lib aclibrary | python3 -c "
+import sys, json
+data = json.loads(sys.stdin.read())
+for r in data.get('results', []):
+    a = r.get('availability', {})
+    print(f\"{r['title']} | {r['authors']} | {a.get('status')} | {a.get('available',0)}/{a.get('total',0)}\")
+"
+
+# Count available copies at a specific branch
+bibcli status S163C2272584 --lib aclibrary | python3 -c "
+import sys, json
+d = json.loads(sys.stdin.read())
+avail = [c for c in d['availability']['copies'] if c['status'] == 'CHECK SHELF']
+print(f\"Available: {d['availability']['available']}, Check Shelf at: {[c['branch'] for c in avail]}\")
+"
+
+# Or with jq (if installed):
+bibcli search "dune" --lib aclibrary | jq -r '.results[] | "\(.title) | \(.availability.status) | \(.availability.available // 0)/\(.availability.total // 0)"'
+```
 
 ## Interpreting the JSON
 
@@ -94,6 +119,7 @@ To answer "can I get this today at branch X": find the record, then check its
 - `--branch` filters search to titles with an available copy at that branch — not "all items at this branch".
 - Digital/e-book availability appears under `availability.digital` (e.g. `OVERDRIVE_LISTEN`).
 - If a search returns nothing, try author, then `--search-type keyword`, then retitle.
+- When checking multiple books in a session, batch status calls and parse JSON together rather than printing each raw.
 
 ## Account commands (holds & checkouts)
 
