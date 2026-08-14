@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.parse
 
 import requests
@@ -48,7 +49,9 @@ DEFAULT_CONFIG = {
 CONFIG_PATH = os.path.expanduser("~/.config/bibcli/libraries.json")
 SESSION_PATH = os.path.expanduser("~/.config/bibcli/session.json")
 SEARCH_TYPES = ("smart", "title", "author", "subject", "keyword")
-UA = "Mozilla/5.0 (X11; Linux x86_64) bibcli/0.1"
+VERSION = "0.2.0"
+RETRIES = 3
+UA = f"Mozilla/5.0 (X11; Linux x86_64) bibcli/{VERSION}"
 
 
 def load_config():
@@ -80,8 +83,33 @@ def resolve_lib(config, name):
     return name, lib
 
 
+def request_with_retry(session, method, url, retries=RETRIES, **kwargs):
+    """Request with backoff retry on 429/5xx; GET also retries connection/timeout errors.
+
+    POST/PUT/DELETE are never retried on timeout/connection errors (double-submit risk);
+    they only retry on explicit 429/5xx responses.
+    """
+    kwargs.setdefault("timeout", 20)
+    last = None
+    for attempt in range(retries):
+        try:
+            r = session.request(method, url, **kwargs)
+            if r.status_code != 429 and r.status_code < 500:
+                return r
+            last = r
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+            if method != "GET" or attempt == retries - 1:
+                raise
+            last = e
+        if attempt < retries - 1:
+            time.sleep(0.5 * (2 ** attempt))
+    if isinstance(last, BaseException):
+        raise last
+    return last
+
+
 def get_json(url, headers=None):
-    r = requests.get(url, headers={"User-Agent": UA, **(headers or {})}, timeout=20)
+    r = request_with_retry(requests, "GET", url, headers={"User-Agent": UA, **(headers or {})})
     r.raise_for_status()
     return r
 
@@ -196,8 +224,26 @@ def availability(lib, metadata_id):
         "held": agg.get("heldCopies"),
         "copies": copies,
         "digital": [d.get("name") for d in data.get("availability", {}).get("digitalFormats", [])],
+        "digital_links": _digital_links(data),
     }
     return result
+
+
+def _digital_links(data):
+    """Provider URLs for digital formats (e.g. OverDrive links), when the API supplies them."""
+    av = data.get("availability", {}) or {}
+    holdings = data.get("entities", {}).get("holdings", {}) or {}
+    links = []
+    for hid in av.get("holdings", []) or []:
+        h = holdings.get(str(hid)) or {}
+        uris = h.get("resourceURIs") or []
+        if uris:
+            links.append({"name": h.get("description") or "Digital", "url": uris[0]})
+    for d in av.get("digitalFormats", []) or []:
+        uri = d.get("resourceURI")
+        if uri and not any(l["url"] == uri for l in links):
+            links.append({"name": d.get("name") or "Digital", "url": uri})
+    return links
 
 
 def cmd_search(args, config):
@@ -254,6 +300,46 @@ def cmd_status(args, config):
     name, lib = resolve_lib(config, args.lib)
     lib["name_key"] = name
     return {"library": name, "record_id": args.record, "availability": availability(lib, args.record)}
+
+
+def cmd_details(args, config):
+    """Full record details via the public bibs endpoint: description, subjects, series, ISBNs."""
+    name, lib = resolve_lib(config, args.lib)
+    lib["name_key"] = name
+    ids = _join_ids(args.ids)
+    url = (
+        f"https://gateway.bibliocommons.com/v2/libraries/{name}/bibs"
+        f"?{urllib.parse.urlencode({'metadataIds': ','.join(ids)})}"
+    )
+    r = get_json(url)
+    bibs = r.json().get("entities", {}).get("bibs", {})
+    out = {}
+    for rid in ids:
+        bib = bibs.get(rid)
+        if bib is None:
+            out[rid] = None
+            continue
+        b = bib.get("briefInfo", {})
+        out[rid] = {
+            "record_id": b.get("metadataId") or rid,
+            "title": b.get("title"),
+            "subtitle": b.get("subtitle"),
+            "authors": b.get("authors"),
+            "format": b.get("format"),
+            "super_formats": b.get("superFormats"),
+            "call_number": b.get("callNumber"),
+            "edition": b.get("edition"),
+            "series": b.get("series"),
+            "isbns": b.get("isbns"),
+            "publication_date": b.get("publicationDate"),
+            "language": b.get("primaryLanguage"),
+            "audiences": b.get("audiences"),
+            "subjects": b.get("subjectHeadings"),
+            "genre": b.get("genreForm"),
+            "rating": b.get("rating"),
+            "description": b.get("description"),
+        }
+    return {"library": name, "count": len(ids), "details": out}
 
 
 def _load_sessions():
@@ -338,13 +424,13 @@ def _gateway(lib, method, path, **kwargs):
         "X-Session-Id": entry["session_id"],
     }
     url = f"https://gateway.bibliocommons.com/v2/libraries/{lib['name_key']}{path}"
-    r = requests.request(method, url, headers=headers, timeout=20, **kwargs)
+    r = request_with_retry(requests, method, url, headers=headers, **kwargs)
     if r.status_code in (401, 403):
         _save_sessions({k: v for k, v in _load_sessions().items() if k != lib["name_key"]})
         entry = _login(lib)
         headers["X-Access-Token"] = entry["access_token"]
         headers["X-Session-Id"] = entry["session_id"]
-        r = requests.request(method, url, headers=headers, timeout=20, **kwargs)
+        r = request_with_retry(requests, method, url, headers=headers, **kwargs)
     r.raise_for_status()
     return r
 
@@ -495,6 +581,7 @@ def main(argv=None):
     common.add_argument("--lib", help="library key (default: config default)")
     common.add_argument("--pretty", action="store_true", help="human-readable JSON")
     parser = argparse.ArgumentParser(prog="bibcli", description="BiblioCommons library catalog CLI", parents=[common])
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_search = sub.add_parser("search", parents=[common], help="search the catalog")
@@ -510,6 +597,10 @@ def main(argv=None):
     p_status = sub.add_parser("status", parents=[common], help="availability for a record")
     p_status.add_argument("record", help="record/metadata id, e.g. S163C2272584")
     p_status.set_defaults(func=cmd_status)
+
+    p_details = sub.add_parser("details", parents=[common], help="full record details (description, subjects, series, ISBNs)")
+    p_details.add_argument("ids", help="comma-separated record ids, e.g. S163C2272584,S163C2475461")
+    p_details.set_defaults(func=cmd_details)
 
     p_branches = sub.add_parser("branches", parents=[common], help="list branches")
     p_branches.set_defaults(func=cmd_branches)

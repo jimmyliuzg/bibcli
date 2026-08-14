@@ -89,4 +89,37 @@ assert fmts <= {'EBOOK'}, fmts
 print('ok:', d['pagination']['count'], 'ebooks')
 "
 
+echo "== details (full record) =="
+"$BIN" details S163C2272584 --lib aclibrary | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+assert d['count']==1
+det=d['details']['S163C2272584']
+assert 'Manager' in det['title'], det
+assert det['description'] and len(det['description'])>50
+assert det['subjects'] and det['isbns']
+print('ok:', det['title'], '| desc', len(det['description']), 'chars |', len(det['subjects']), 'subjects')
+"
+
+echo "== details multi-id =="
+"$BIN" details S163C2272584,S163C2475461 --lib aclibrary | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+assert d['count']==2 and set(d['details'])=={'S163C2272584','S163C2475461'}
+assert 'ELECTRONIC_FORMATS' in d['details']['S163C2475461']['super_formats']
+print('ok: 2 records, digital manifestation', d['details']['S163C2475461']['format'], '/', d['details']['S163C2475461']['super_formats'])
+"
+
+echo "== digital provider links =="
+"$BIN" status S163C2475461 --lib aclibrary | python3 -c "
+import json,sys
+a=json.load(sys.stdin)['availability']
+assert 'OVERDRIVE_LISTEN' in a['digital'], a
+assert a['digital_links'] and any('overdrive.com' in l['url'] for l in a['digital_links']), a['digital_links']
+print('ok:', a['digital_links'][0]['url'])
+"
+
+echo "== version =="
+"$BIN" --version | grep -qE '^bibcli [0-9]+\.[0-9]+' && echo "ok: $("$BIN" --version)"
+
 echo "ALL SMOKE TESTS PASSED"

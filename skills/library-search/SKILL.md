@@ -39,6 +39,9 @@ bibcli search "dune" --page 2
 # Availability for a specific record
 bibcli status S163C2272584 --lib aclibrary
 
+# Full record details — description, subjects, series, ISBNs, edition (one or many)
+bibcli details S163C2272584,S163C2475461 --lib aclibrary
+
 # List branches (codes + names)
 bibcli branches --lib aclibrary
 
@@ -94,7 +97,8 @@ bibcli search "dune" --lib aclibrary | jq -r '.results[] | "\(.title) | \(.avail
         "copies": [
           {"branch": "Fremont", "code": "FRM", "call_number": "…", "due": "2026-08-18", "status": "Checked out"}
         ],
-        "digital": ["OVERDRIVE_LISTEN"]
+        "digital": ["OVERDRIVE_LISTEN"],
+        "digital_links": [{"name": "Click here to access", "url": "http://link.overdrive.com/?websiteId=647&titleId=4785440"}]
       }
     }
   ]
@@ -117,6 +121,8 @@ To answer "can I get this today at branch X": find the record, then check its
 ### Tips
 
 - **First result is usually the match.** `smart` search can add fuzzy matches at rank ≥2 (e.g. a loosely-related title after the exact one). Use `--search-type title` for precision.
+- `details` returns full metadata (description, subjects, series, ISBNs) for one or more record ids — use it to judge relevance before checking availability.
+- Digital provider links (e.g. OverDrive) appear under `availability.digital_links` as `[{name, url}]`; `availability.digital` lists format names only.
 - `--branch` filters search to titles with an available copy at that branch — not "all items at this branch".
 - Digital/e-book availability appears under `availability.digital` (e.g. `OVERDRIVE_LISTEN`).
 - If a search returns nothing, try author, then `--search-type keyword`, then retitle.

@@ -16,8 +16,10 @@ JSON by default, so agents can call it and reason over the result. `--pretty` fo
 
 - **Search** — smart, title, author, subject, or keyword; ISBN works too
 - **Availability** — per-copy branch, call number, due date, and status (`CHECK SHELF` / `Checked out` / `ON HOLDSHELF`)
+- **Details** — full record metadata (description, subjects, series, ISBNs, edition, audience) for one or many records
 - **Branch filter** — `--branch` shows only titles with an available copy at that branch
 - **Digital formats** — e-book / e-audiobook surface with provider links (e.g. OverDrive)
+- **Resilient** — retries with backoff on rate limits (429) and transient 5xx / network errors
 - **Multi-library** — one config entry per library; defaults ship for AC Library, SFPL, Boston Public, Chicago Public, Edmonton Public, Carnegie Library of Pittsburgh (Allegheny County), and Christchurch City Libraries
 - **Agent-friendly** — stable JSON output, no interactive prompts, no auth
 - **Holds & checkouts** — list, place, cancel, and renew with a library card (session cached locally, PIN never stored)
@@ -65,6 +67,10 @@ bibcli search "dune" --page 2
 # per-branch availability for a specific record
 bibcli status S163C2272584 --pretty
 
+# full record details — description, subjects, series, ISBNs (one or many)
+bibcli details S163C2272584
+bibcli details S163C2272584,S163C2475461
+
 # list branches
 bibcli branches
 ```
@@ -111,7 +117,8 @@ bibcli branches
           {"branch": "Fremont", "code": "FRM", "call_number": "155.24 CLEAR",
            "due": "2025-02-19", "status": "Checked out"}
         ],
-        "digital": []
+        "digital": [],
+        "digital_links": []
       }
     }
   ]
@@ -185,7 +192,7 @@ Two public, unauthenticated endpoints:
 | Step | Endpoint |
 |---|---|
 | Search | `GET {host}/v2/search?query=…&searchType=…` — server-rendered HTML with an embedded JSON state blob (`data-iso-key`) that carries results, bib metadata, facets, and pagination |
-| Bib details | `GET gateway.bibliocommons.com/v2/libraries/{lib}/bibs?metadataIds=…` |
+| Bib details | `GET gateway.bibliocommons.com/v2/libraries/{lib}/bibs?metadataIds=…` (`bibcli details`) |
 | Availability | `GET gateway.bibliocommons.com/v2/libraries/{lib}/bibs/{id}/availability` — per-copy branch, call number, due date, status |
 | Branches | from the search page's library entity (`entities.libraries.{id}.branches`) |
 
@@ -206,6 +213,9 @@ No session, no cookies, no auth for any of it. Availability reflects live circul
 - [x] Holds & checkouts (library-card login)
 - [x] Pagination for deep result sets
 - [x] `--format` filter (book / e-book / audiobook / DVD)
+- [x] `details` — description, subjects, series, ISBNs for one/many records
+- [x] Digital provider links (OverDrive) in availability output
+- [x] Retry with backoff on 429/5xx and transient network errors
 
 ## License
 
