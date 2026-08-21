@@ -8,6 +8,7 @@ import re
 import sys
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
@@ -280,6 +281,7 @@ def cmd_search(args, config):
             "format": brief.get("format"),
             "super_formats": brief.get("superFormats"),
             "call_number": brief.get("callNumber"),
+            "isbns": brief.get("isbns"),
         }
         if not args.no_availability:
             item["availability"] = availability(lib, rid)
@@ -299,7 +301,19 @@ def cmd_search(args, config):
 def cmd_status(args, config):
     name, lib = resolve_lib(config, args.lib)
     lib["name_key"] = name
-    return {"library": name, "record_id": args.record, "availability": availability(lib, args.record)}
+    ids = _join_ids(args.record)
+
+    def safe_availability(rid):
+        try:
+            return availability(lib, rid)
+        except requests.exceptions.HTTPError as e:
+            return {"error": f"HTTP {e.response.status_code}", "copies": [], "digital": [], "digital_links": []}
+
+    if len(ids) == 1:
+        return {"library": name, "record_id": ids[0], "availability": availability(lib, ids[0])}
+    with ThreadPoolExecutor(max_workers=min(len(ids), 8)) as pool:
+        availabilities = list(pool.map(safe_availability, ids))
+    return {"library": name, "count": len(ids), "records": dict(zip(ids, availabilities))}
 
 
 def cmd_details(args, config):
@@ -436,7 +450,8 @@ def _gateway(lib, method, path, **kwargs):
 
 
 def _join_ids(arg):
-    ids = [x.strip() for x in (arg or "").split(",") if x.strip()]
+    parts = arg if isinstance(arg, list) else (arg or "").split(",")
+    ids = [x.strip() for part in parts for x in part.split(",") if x.strip()]
     if not ids:
         raise SystemExit("error: at least one id required (comma-separated)")
     return ids
@@ -484,13 +499,14 @@ def cmd_renew(args, config):
     name, lib = resolve_lib(config, args.lib)
     lib["name_key"] = name
     entry = _session(lib)
+    ids = _join_ids(args.ids)
     r = _gateway(
         lib,
         "POST",
         "/checkouts/renewal",
-        json={"accountId": entry["account_id"], "checkoutIds": _join_ids(args.ids)},
+        json={"accountId": entry["account_id"], "checkoutIds": ids},
     )
-    return {"library": name, "renewed": _join_ids(args.ids), "response": r.json()}
+    return {"library": name, "renewed": ids, "response": r.json()}
 
 
 def cmd_holds(args, config):
@@ -538,19 +554,21 @@ def cmd_hold_cancel(args, config):
     name, lib = resolve_lib(config, args.lib)
     lib["name_key"] = name
     entry = _session(lib)
+    ids = _join_ids(args.ids)
     r = _gateway(
         lib,
         "DELETE",
         "/holds",
-        json={"accountId": entry["account_id"], "holdIds": _join_ids(args.ids)},
+        json={"accountId": entry["account_id"], "holdIds": ids},
     )
-    return {"library": name, "cancelled": _join_ids(args.ids), "response": r.json()}
+    return {"library": name, "cancelled": ids, "response": r.json()}
 
 
 def cmd_branches(args, config):
     name, lib = resolve_lib(config, args.lib)
     lib["name_key"] = name
-    return {"library": name, "branches": normalize_branches(branches(lib))}
+    out = normalize_branches(branches(lib))
+    return {"library": name, "count": len(out), "branches": out}
 
 
 def cmd_config(args, config):
@@ -595,11 +613,11 @@ def main(argv=None):
     p_search.set_defaults(func=cmd_search)
 
     p_status = sub.add_parser("status", parents=[common], help="availability for a record")
-    p_status.add_argument("record", help="record/metadata id, e.g. S163C2272584")
+    p_status.add_argument("record", nargs="+", help="one or more record/metadata ids, space- or comma-separated, e.g. S163C2272584")
     p_status.set_defaults(func=cmd_status)
 
     p_details = sub.add_parser("details", parents=[common], help="full record details (description, subjects, series, ISBNs)")
-    p_details.add_argument("ids", help="comma-separated record ids, e.g. S163C2272584,S163C2475461")
+    p_details.add_argument("ids", nargs="+", help="one or more record ids, space- or comma-separated, e.g. S163C2272584 S163C2475461")
     p_details.set_defaults(func=cmd_details)
 
     p_branches = sub.add_parser("branches", parents=[common], help="list branches")
