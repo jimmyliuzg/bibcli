@@ -3,4 +3,3 @@ __pycache__/
 *.har
 .spike/
 .venv/
-docs/
