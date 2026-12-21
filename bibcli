@@ -6,11 +6,21 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
+
+_HTTP_SESSION = None
+
+
+def _http_session():
+    global _HTTP_SESSION
+    if _HTTP_SESSION is None:
+        _HTTP_SESSION = requests.Session()
+    return _HTTP_SESSION
 
 DEFAULT_CONFIG = {
     "default_library": "aclibrary",
@@ -58,21 +68,60 @@ UA = f"Mozilla/5.0 (X11; Linux x86_64) bibcli/{VERSION}"
 def load_config():
     config = json.loads(json.dumps(DEFAULT_CONFIG))
     if os.path.exists(CONFIG_PATH):
-        with open(CONFIG_PATH) as fh:
-            user = json.load(fh)
-        for lib_name, lib in user.get("libraries", {}).items():
+        try:
+            with open(CONFIG_PATH) as fh:
+                user = json.load(fh)
+        except json.JSONDecodeError as e:
+            raise SystemExit(f"error: invalid JSON in {CONFIG_PATH}: {e}")
+        removed = set(user.get("removed_libraries") or [])
+        for lib_name in removed:
+            config["libraries"].pop(lib_name, None)
+        for lib_name, lib in (user.get("libraries") or {}).items():
             config["libraries"].setdefault(lib_name, {}).update(lib)
-        for key in ("default_library", "default_branch"):
-            if user.get(key):
-                config[key] = user[key]
+        if removed:
+            config["removed_libraries"] = sorted(removed)
+        if user.get("default_library"):
+            config["default_library"] = user["default_library"]
+        if "default_branch" in user:
+            config["default_branch"] = user["default_branch"]
     return config
 
 
+def _atomic_write_json(path, data, mode=None):
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", dir=parent)
+    try:
+        if mode is not None:
+            os.fchmod(fd, mode)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_path, path)
+        if mode is not None:
+            os.chmod(path, mode)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def save_config(config):
-    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
-    with open(CONFIG_PATH, "w") as fh:
-        json.dump(config, fh, indent=2)
-        fh.write("\n")
+    _atomic_write_json(CONFIG_PATH, config)
+
+
+def gateway_lib(lib):
+    """BiblioCommons gateway library slug (explicit 'slug' or host subdomain)."""
+    if lib.get("slug"):
+        return lib["slug"]
+    host = lib.get("host") or ""
+    return host.split(".")[0]
+
+
+def resolve_default_branch(config, lib):
+    return lib.get("default_branch") or config.get("default_branch")
 
 
 def resolve_lib(config, name):
@@ -81,38 +130,67 @@ def resolve_lib(config, name):
     lib = config["libraries"].get(name)
     if lib is None:
         raise SystemExit(f"error: unknown library '{name}'. configure with `bibcli config add`")
-    return name, lib
+    return name, {**lib, "name_key": name}
+
+
+def _retry_delay(response, attempt):
+    if response is not None:
+        ra = response.headers.get("Retry-After")
+        if ra:
+            try:
+                return min(max(float(ra), 0.0), 30.0)
+            except ValueError:
+                pass
+    return 0.5 * (2 ** attempt)
 
 
 def request_with_retry(session, method, url, retries=RETRIES, **kwargs):
-    """Request with backoff retry on 429/5xx; GET also retries connection/timeout errors.
+    """Request with backoff retry on transient errors.
 
-    POST/PUT/DELETE are never retried on timeout/connection errors (double-submit risk);
-    they only retry on explicit 429/5xx responses.
+    GET/HEAD/OPTIONS retry 429, 5xx, and connection/timeout errors.
+    Mutating methods (POST/PUT/DELETE) only retry explicit 429/503 responses to
+    avoid double-submitting holds, renewals, or cancellations.
     """
     kwargs.setdefault("timeout", 20)
+    retries = max(1, retries)
+    method_upper = method.upper()
+    idempotent = method_upper in ("GET", "HEAD", "OPTIONS")
     last = None
     for attempt in range(retries):
         try:
-            r = session.request(method, url, **kwargs)
-            if r.status_code != 429 and r.status_code < 500:
+            r = session.request(method_upper, url, **kwargs)
+            retryable_status = (
+                r.status_code == 429 or r.status_code >= 500
+                if idempotent
+                else r.status_code in (429, 503)
+            )
+            if not retryable_status:
                 return r
             last = r
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
-            if method != "GET" or attempt == retries - 1:
+            if not idempotent or attempt == retries - 1:
                 raise
             last = e
         if attempt < retries - 1:
-            time.sleep(0.5 * (2 ** attempt))
+            time.sleep(_retry_delay(last if isinstance(last, requests.Response) else None, attempt))
     if isinstance(last, BaseException):
         raise last
     return last
 
 
 def get_json(url, headers=None):
-    r = request_with_retry(requests, "GET", url, headers={"User-Agent": UA, **(headers or {})})
+    r = request_with_retry(_http_session(), "GET", url, headers={"User-Agent": UA, **(headers or {})})
     r.raise_for_status()
     return r
+
+
+def _safe_json(r):
+    if not r.content or not r.text.strip():
+        return None
+    try:
+        return r.json()
+    except ValueError as e:
+        raise SystemExit(f"error: invalid JSON from {r.url}: {e}")
 
 
 def iso_blob(site_host, path, params=None):
@@ -121,44 +199,60 @@ def iso_blob(site_host, path, params=None):
         url = f"{url}?{urllib.parse.urlencode(params)}"
     r = get_json(url)
     m = re.search(
-        r'<script type="application/json" data-iso-key="_0">(.*?)</script>',
+        r'<script\b[^>]*\bdata-iso-key="_0"[^>]*>(.*?)</script>',
         r.text,
         re.S,
     )
     if not m:
         raise SystemExit("error: no iso data blob in response")
-    return json.loads(m.group(1))
+    try:
+        return json.loads(m.group(1))
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"error: malformed iso data blob: {e}")
 
 
 def library_id(blob):
-    libs = blob.get("entities", {}).get("libraries", {})
+    libs = (blob.get("entities") or {}).get("libraries") or {}
     return next(iter(libs), None)
 
 
 def branches(lib):
     site_host = lib["host"]
-    blob = iso_blob(site_host, "/v2/search", {"query": "a", "searchType": "smart", "size": 1})
+    blob = iso_blob(site_host, "/v2/search", {"query": "a", "searchType": "smart", "limit": 1})
     lid = library_id(blob)
     if not lid:
         return []
-    return blob["entities"]["libraries"][lid].get("branches", [])
+    return ((blob.get("entities") or {}).get("libraries") or {}).get(lid, {}).get("branches") or []
 
 
 def normalize_branches(raw_branches):
     out = []
-    for b in raw_branches:
-        out.append({"code": b.get("code"), "name": b.get("name")})
+    for b in raw_branches or []:
+        if not isinstance(b, dict):
+            continue
+        code = b.get("code")
+        name = b.get("name")
+        if code is None and name is None:
+            continue
+        out.append({"code": code, "name": name})
     return out
 
 
 def match_branch(branch_list, want):
-    want = want.strip().lower()
+    want = (want or "").strip().lower()
+    if not want:
+        raise SystemExit("error: branch cannot be empty. see `bibcli branches`")
     for b in branch_list:
-        if b["code"].lower() == want or b["name"].lower() == want:
+        code = (b.get("code") or "").lower()
+        name = (b.get("name") or "").lower()
+        if code == want or name == want:
             return b["code"]
-    for b in branch_list:
-        if b["name"].lower().startswith(want):
-            return b["code"]
+    matches = [b for b in branch_list if (b.get("name") or "").lower().startswith(want)]
+    if len(matches) == 1:
+        return matches[0]["code"]
+    if len(matches) > 1:
+        opts = ", ".join(f"{m.get('name')} ({m.get('code')})" for m in matches)
+        raise SystemExit(f"error: ambiguous branch '{want}', matches: {opts}")
     raise SystemExit(f"error: unknown branch '{want}'. see `bibcli branches`")
 
 
@@ -168,6 +262,7 @@ FORMAT_NAMES = {
     "ebook": "EBOOK",
     "audiobook": "AB",
     "e-audiobook": "EAUDIOBOOK",
+    "eaudiobook": "EAUDIOBOOK",
     "dvd": "DVD",
     "blu-ray": "BLURAY",
     "bluray": "BLURAY",
@@ -185,12 +280,13 @@ FORMAT_CODES = sorted(set(FORMAT_NAMES.values()))
 
 
 def match_format(want):
-    want = want.strip().lower().replace("_", "-")
-    if want in FORMAT_NAMES:
-        return FORMAT_NAMES[want]
-    up = want.upper()
-    if up in FORMAT_CODES:
-        return up
+    raw = (want or "").strip()
+    key = raw.lower().replace("_", "-")
+    if key in FORMAT_NAMES:
+        return FORMAT_NAMES[key]
+    code = raw.upper().replace("-", "_")
+    if code in FORMAT_CODES:
+        return code
     raise SystemExit(
         f"error: unknown format '{want}'. try one of: "
         f"{', '.join(FORMAT_NAMES)} or a code ({', '.join(FORMAT_CODES)})"
@@ -199,48 +295,63 @@ def match_format(want):
 
 def availability(lib, metadata_id):
     url = (
-        f"https://gateway.bibliocommons.com/v2/libraries/{lib['name_key']}"
+        f"https://gateway.bibliocommons.com/v2/libraries/{gateway_lib(lib)}"
         f"/bibs/{metadata_id}/availability"
     )
     r = get_json(url)
-    data = r.json()
-    agg = data.get("entities", {}).get("availabilities", {}).get(metadata_id, {})
-    items = data.get("entities", {}).get("bibItems", {})
+    data = _safe_json(r) or {}
+    entities = data.get("entities") or {}
+    agg = (entities.get("availabilities") or {}).get(metadata_id) or {}
+    items = entities.get("bibItems") or {}
     copies = []
     for item_id, it in sorted(items.items()):
-        branch = it.get("branch", {}) or {}
+        it = it or {}
+        branch = it.get("branch") or {}
         copies.append(
             {
                 "branch": branch.get("name"),
                 "code": branch.get("code"),
                 "call_number": it.get("callNumber"),
                 "due": it.get("dueDate"),
-                "status": it.get("availability", {}).get("libraryStatus"),
+                "status": (it.get("availability") or {}).get("libraryStatus"),
             }
         )
+    av = data.get("availability") or {}
     result = {
         "status": agg.get("status"),
         "total": agg.get("totalCopies"),
         "available": agg.get("availableCopies"),
         "held": agg.get("heldCopies"),
         "copies": copies,
-        "digital": [d.get("name") for d in data.get("availability", {}).get("digitalFormats", [])],
+        "digital": [d.get("name") for d in (av.get("digitalFormats") or []) if isinstance(d, dict)],
         "digital_links": _digital_links(data),
     }
     return result
 
 
+def safe_availability(lib, rid):
+    try:
+        return availability(lib, rid)
+    except requests.exceptions.HTTPError as e:
+        code = e.response.status_code if e.response is not None else "unknown"
+        return {"error": f"HTTP {code}", "copies": [], "digital": [], "digital_links": []}
+    except requests.exceptions.RequestException as e:
+        return {"error": str(e), "copies": [], "digital": [], "digital_links": []}
+
+
 def _digital_links(data):
     """Provider URLs for digital formats (e.g. OverDrive links), when the API supplies them."""
-    av = data.get("availability", {}) or {}
-    holdings = data.get("entities", {}).get("holdings", {}) or {}
+    av = data.get("availability") or {}
+    holdings = (data.get("entities") or {}).get("holdings") or {}
     links = []
-    for hid in av.get("holdings", []) or []:
+    for hid in av.get("holdings") or []:
         h = holdings.get(str(hid)) or {}
         uris = h.get("resourceURIs") or []
         if uris:
             links.append({"name": h.get("description") or "Digital", "url": uris[0]})
-    for d in av.get("digitalFormats", []) or []:
+    for d in av.get("digitalFormats") or []:
+        if not isinstance(d, dict):
+            continue
         uri = d.get("resourceURI")
         if uri and not any(l["url"] == uri for l in links):
             links.append({"name": d.get("name") or "Digital", "url": uri})
@@ -248,8 +359,11 @@ def _digital_links(data):
 
 
 def cmd_search(args, config):
+    if args.page < 1:
+        raise SystemExit("error: --page must be >= 1")
+    if args.size < 1:
+        raise SystemExit("error: --size must be >= 1")
     name, lib = resolve_lib(config, args.lib)
-    lib["name_key"] = name
     params = {
         "query": args.query,
         "searchType": args.search_type,
@@ -263,16 +377,16 @@ def cmd_search(args, config):
     if args.format:
         params["f_FORMAT"] = match_format(args.format)
     blob = iso_blob(lib["host"], "/v2/search", params)
-    cs = blob.get("search", {}).get("catalogSearch", {})
-    results = cs.get("results", [])
-    bibs = blob.get("entities", {}).get("bibs", {})
+    cs = (blob.get("search") or {}).get("catalogSearch") or {}
+    results = cs.get("results") or []
+    bibs = (blob.get("entities") or {}).get("bibs") or {}
     out_results = []
     for group in results:
-        rid = group.get("representative")
+        rid = (group or {}).get("representative")
         if not rid:
             continue
-        bib = bibs.get(rid, {})
-        brief = bib.get("briefInfo", {})
+        bib = bibs.get(rid) or {}
+        brief = bib.get("briefInfo") or {}
         item = {
             "record_id": rid,
             "title": brief.get("title"),
@@ -283,9 +397,13 @@ def cmd_search(args, config):
             "call_number": brief.get("callNumber"),
             "isbns": brief.get("isbns"),
         }
-        if not args.no_availability:
-            item["availability"] = availability(lib, rid)
         out_results.append(item)
+    if not args.no_availability and out_results:
+        rids = [item["record_id"] for item in out_results]
+        with ThreadPoolExecutor(max_workers=min(len(rids), 8)) as pool:
+            avails = list(pool.map(lambda rid: safe_availability(lib, rid), rids))
+        for item, av in zip(out_results, avails):
+            item["availability"] = av
     return {
         "library": name,
         "query": args.query,
@@ -300,40 +418,31 @@ def cmd_search(args, config):
 
 def cmd_status(args, config):
     name, lib = resolve_lib(config, args.lib)
-    lib["name_key"] = name
     ids = _join_ids(args.record)
-
-    def safe_availability(rid):
-        try:
-            return availability(lib, rid)
-        except requests.exceptions.HTTPError as e:
-            return {"error": f"HTTP {e.response.status_code}", "copies": [], "digital": [], "digital_links": []}
-
     if len(ids) == 1:
         return {"library": name, "record_id": ids[0], "availability": availability(lib, ids[0])}
     with ThreadPoolExecutor(max_workers=min(len(ids), 8)) as pool:
-        availabilities = list(pool.map(safe_availability, ids))
+        availabilities = list(pool.map(lambda rid: safe_availability(lib, rid), ids))
     return {"library": name, "count": len(ids), "records": dict(zip(ids, availabilities))}
 
 
 def cmd_details(args, config):
     """Full record details via the public bibs endpoint: description, subjects, series, ISBNs."""
     name, lib = resolve_lib(config, args.lib)
-    lib["name_key"] = name
     ids = _join_ids(args.ids)
     url = (
-        f"https://gateway.bibliocommons.com/v2/libraries/{name}/bibs"
+        f"https://gateway.bibliocommons.com/v2/libraries/{gateway_lib(lib)}/bibs"
         f"?{urllib.parse.urlencode({'metadataIds': ','.join(ids)})}"
     )
     r = get_json(url)
-    bibs = r.json().get("entities", {}).get("bibs", {})
+    bibs = ((_safe_json(r) or {}).get("entities") or {}).get("bibs") or {}
     out = {}
     for rid in ids:
         bib = bibs.get(rid)
         if bib is None:
             out[rid] = None
             continue
-        b = bib.get("briefInfo", {})
+        b = bib.get("briefInfo") or {}
         out[rid] = {
             "record_id": b.get("metadataId") or rid,
             "title": b.get("title"),
@@ -361,16 +470,34 @@ def _load_sessions():
         return {}
     try:
         with open(SESSION_PATH) as fh:
-            return json.load(fh)
+            data = json.load(fh)
+            return data if isinstance(data, dict) else {}
     except (json.JSONDecodeError, OSError):
         return {}
 
 
 def _save_sessions(sessions):
-    os.makedirs(os.path.dirname(SESSION_PATH), exist_ok=True)
-    fd = os.open(SESSION_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        json.dump(sessions, fh, indent=2)
+    _atomic_write_json(SESSION_PATH, sessions, mode=0o600)
+
+
+def _extract_csrf_token(html):
+    for tag in re.findall(r'<input\b[^>]*>', html, re.I | re.S):
+        if re.search(r'\bname=["\']authenticity_token["\']', tag, re.I):
+            m = re.search(r'\bvalue=["\']([^"\']+)["\']', tag, re.I)
+            if m:
+                return m.group(1)
+    return None
+
+
+def _get_cookie(cookiejar, name, host=None):
+    matches = [c for c in cookiejar if c.name == name]
+    if not matches:
+        return None
+    if host:
+        for c in matches:
+            if (c.domain or "").lstrip(".") == host:
+                return c.value
+    return matches[-1].value
 
 
 def _login(lib):
@@ -379,12 +506,11 @@ def _login(lib):
     login_url = f"https://{host}/user/login"
     session = requests.Session()
     session.headers["User-Agent"] = UA
-    r = session.get(login_url, params={"destination": "x"}, timeout=20)
+    r = request_with_retry(session, "GET", login_url, params={"destination": "x"})
     r.raise_for_status()
-    m = re.search(r'name="authenticity_token"[^>]*value="([^"]+)"', r.text)
-    if not m:
+    token = _extract_csrf_token(r.text)
+    if not token:
         raise SystemExit(f"error: could not find login form at {login_url}")
-    token = m.group(1)
     barcode = os.environ.get("BIBLI_BARCODE")
     pin = os.environ.get("BIBLI_PIN")
     if not barcode or not pin:
@@ -396,26 +522,26 @@ def _login(lib):
         timeout=20,
     )
     r.raise_for_status()
-    access = session.cookies.get("bc_access_token")
-    sid = session.cookies.get("session_id")
+    access = _get_cookie(session.cookies, "bc_access_token", host)
+    sid = _get_cookie(session.cookies, "session_id", host)
     if not access or not sid:
         raise SystemExit("error: login failed — wrong barcode/PIN or captcha")
     account_id = None
     try:
-        me = session.get(
-            f"https://gateway.bibliocommons.com/v2/libraries/{lib['name_key']}/accounts/me",
+        me = request_with_retry(
+            session,
+            "GET",
+            f"https://gateway.bibliocommons.com/v2/libraries/{gateway_lib(lib)}/accounts/me",
             headers={"X-Access-Token": access, "X-Session-Id": sid},
-            timeout=20,
         )
         if me.ok:
-            account_id = me.json().get("id")
-    except requests.RequestException:
+            me_data = me.json()
+            account_id = me_data.get("id")
+            if account_id is None:
+                accounts = ((me_data.get("entities") or {}).get("accounts") or {})
+                account_id = next(iter(accounts), None)
+    except (requests.RequestException, ValueError):
         pass
-    if account_id is None:
-        try:
-            account_id = int(sid.split("-")[-1]) + 1
-        except (ValueError, IndexError):
-            account_id = None
     entry = {"host": host, "access_token": access, "session_id": sid, "account_id": account_id}
     sessions = _load_sessions()
     sessions[lib["name_key"]] = entry
@@ -430,21 +556,44 @@ def _session(lib):
     return _login(lib)
 
 
-def _gateway(lib, method, path, **kwargs):
+def _require_account_id(entry):
+    account_id = entry.get("account_id")
+    if account_id is None:
+        raise SystemExit("error: could not determine account_id; re-run `bibcli login`")
+    return account_id
+
+
+def _gateway(lib, method, path, *, params=None, json_body=None, account_in=None, **kwargs):
     entry = _session(lib)
-    headers = {
-        "User-Agent": UA,
-        "X-Access-Token": entry["access_token"],
-        "X-Session-Id": entry["session_id"],
-    }
-    url = f"https://gateway.bibliocommons.com/v2/libraries/{lib['name_key']}{path}"
-    r = request_with_retry(requests, method, url, headers=headers, **kwargs)
-    if r.status_code in (401, 403):
+    url = f"https://gateway.bibliocommons.com/v2/libraries/{gateway_lib(lib)}{path}"
+    method_upper = method.upper()
+
+    def build_call(sess_entry):
+        headers = {
+            "User-Agent": UA,
+            "X-Access-Token": sess_entry["access_token"],
+            "X-Session-Id": sess_entry["session_id"],
+        }
+        call_kwargs = dict(kwargs)
+        call_kwargs["headers"] = headers
+        if params is not None or account_in == "params":
+            p = dict(params or {})
+            if account_in == "params":
+                p["accountId"] = _require_account_id(sess_entry)
+            call_kwargs["params"] = p
+        if json_body is not None or account_in == "json":
+            j = dict(json_body or {})
+            if account_in == "json":
+                j["accountId"] = _require_account_id(sess_entry)
+            call_kwargs["json"] = j
+        return call_kwargs
+
+    r = request_with_retry(_http_session(), method_upper, url, **build_call(entry))
+    should_refresh = r.status_code == 401 or (r.status_code == 403 and method_upper == "GET")
+    if should_refresh:
         _save_sessions({k: v for k, v in _load_sessions().items() if k != lib["name_key"]})
         entry = _login(lib)
-        headers["X-Access-Token"] = entry["access_token"]
-        headers["X-Session-Id"] = entry["session_id"]
-        r = request_with_retry(requests, method, url, headers=headers, **kwargs)
+        r = request_with_retry(_http_session(), method_upper, url, **build_call(entry))
     r.raise_for_status()
     return r
 
@@ -459,7 +608,6 @@ def _join_ids(arg):
 
 def cmd_login(args, config):
     name, lib = resolve_lib(config, args.lib)
-    lib["name_key"] = name
     entry = _login(lib)
     return {"library": name, "ok": True, "account_id": entry["account_id"]}
 
@@ -474,15 +622,14 @@ def cmd_logout(args, config):
 
 def cmd_checkouts(args, config):
     name, lib = resolve_lib(config, args.lib)
-    lib["name_key"] = name
-    entry = _session(lib)
-    r = _gateway(lib, "GET", "/checkouts", params={"accountId": entry["account_id"]})
-    entities = r.json().get("entities", {})
-    checkouts = entities.get("checkouts", {})
-    bibs = entities.get("bibs", {})
+    r = _gateway(lib, "GET", "/checkouts", account_in="params")
+    entities = (_safe_json(r) or {}).get("entities") or {}
+    checkouts = entities.get("checkouts") or {}
+    bibs = entities.get("bibs") or {}
     out = []
     for cid, item in sorted(checkouts.items()):
-        bib = bibs.get(item.get("metadataId"), {}).get("briefInfo", {})
+        item = item or {}
+        bib = (bibs.get(item.get("metadataId")) or {}).get("briefInfo") or {}
         out.append({
             "checkout_id": item.get("checkoutId") or cid,
             "metadata_id": item.get("metadataId"),
@@ -497,29 +644,27 @@ def cmd_checkouts(args, config):
 
 def cmd_renew(args, config):
     name, lib = resolve_lib(config, args.lib)
-    lib["name_key"] = name
-    entry = _session(lib)
     ids = _join_ids(args.ids)
     r = _gateway(
         lib,
         "POST",
         "/checkouts/renewal",
-        json={"accountId": entry["account_id"], "checkoutIds": ids},
+        json_body={"checkoutIds": ids},
+        account_in="json",
     )
-    return {"library": name, "renewed": ids, "response": r.json()}
+    return {"library": name, "renewed": ids, "response": _safe_json(r)}
 
 
 def cmd_holds(args, config):
     name, lib = resolve_lib(config, args.lib)
-    lib["name_key"] = name
-    entry = _session(lib)
-    r = _gateway(lib, "GET", "/holds", params={"accountId": entry["account_id"]})
-    entities = r.json().get("entities", {})
-    holds = entities.get("holds", {})
-    bibs = entities.get("bibs", {})
+    r = _gateway(lib, "GET", "/holds", account_in="params")
+    entities = (_safe_json(r) or {}).get("entities") or {}
+    holds = entities.get("holds") or {}
+    bibs = entities.get("bibs") or {}
     out = []
     for hid, item in sorted(holds.items()):
-        bib = bibs.get(item.get("metadataId"), {}).get("briefInfo", {})
+        item = item or {}
+        bib = (bibs.get(item.get("metadataId")) or {}).get("briefInfo") or {}
         out.append({
             "hold_id": item.get("holdId") or hid,
             "metadata_id": item.get("metadataId"),
@@ -534,59 +679,110 @@ def cmd_holds(args, config):
 
 def cmd_hold(args, config):
     name, lib = resolve_lib(config, args.lib)
-    lib["name_key"] = name
-    entry = _session(lib)
-    if not args.branch:
-        raise SystemExit("error: hold requires --branch <code> (pickup location)")
-    code = match_branch(normalize_branches(branches(lib)), args.branch)
+    material_params = {"errorMessageLocale": "en-US"}
+    code = None
+    if args.material_type == "PHYSICAL":
+        branch_want = args.branch or resolve_default_branch(config, lib)
+        if not branch_want:
+            raise SystemExit("error: physical hold requires --branch <code> (or `bibcli config set-branch`)")
+        code = match_branch(normalize_branches(branches(lib)), branch_want)
+        material_params["branchId"] = code
+    elif args.branch:
+        code = match_branch(normalize_branches(branches(lib)), args.branch)
+        material_params["branchId"] = code
     body = {
-        "accountId": entry["account_id"],
         "metadataId": args.record,
         "materialType": args.material_type,
         "enableSingleClickHolds": False,
-        "materialParams": {"branchId": code, "errorMessageLocale": "en-US"},
+        "materialParams": material_params,
     }
-    r = _gateway(lib, "POST", "/holds", json=body)
-    return {"library": name, "record_id": args.record, "pickup": code, "response": r.json()}
+    r = _gateway(lib, "POST", "/holds", json_body=body, account_in="json")
+    return {"library": name, "record_id": args.record, "pickup": code, "response": _safe_json(r)}
 
 
 def cmd_hold_cancel(args, config):
     name, lib = resolve_lib(config, args.lib)
-    lib["name_key"] = name
-    entry = _session(lib)
     ids = _join_ids(args.ids)
     r = _gateway(
         lib,
         "DELETE",
         "/holds",
-        json={"accountId": entry["account_id"], "holdIds": ids},
+        json_body={"holdIds": ids},
+        account_in="json",
     )
-    return {"library": name, "cancelled": ids, "response": r.json()}
+    return {"library": name, "cancelled": ids, "response": _safe_json(r)}
 
 
 def cmd_branches(args, config):
     name, lib = resolve_lib(config, args.lib)
-    lib["name_key"] = name
     out = normalize_branches(branches(lib))
     return {"library": name, "count": len(out), "branches": out}
+
+
+def _clean_host(raw_host):
+    host = (raw_host or "").strip()
+    if "://" in host:
+        parsed = urllib.parse.urlparse(host)
+        host = parsed.netloc or parsed.path
+    host = host.strip().strip("/").split("/")[0]
+    if not host or "." not in host:
+        raise SystemExit(f"error: invalid --host '{raw_host}' (expected e.g. sjpl.bibliocommons.com)")
+    return host
 
 
 def cmd_config(args, config):
     if args.action == "show":
         return config
     if args.action == "add":
-        if not args.name:
+        if not args.name or not args.host:
             raise SystemExit("error: config add needs NAME and --host")
-        entry = {"name": args.display or args.name, "host": args.host}
+        entry = {"name": args.display or args.name, "host": _clean_host(args.host)}
+        if args.slug:
+            entry["slug"] = args.slug.strip()
         config["libraries"][args.name] = entry
+        if "removed_libraries" in config:
+            config["removed_libraries"] = [x for x in config["removed_libraries"] if x != args.name]
+            if not config["removed_libraries"]:
+                del config["removed_libraries"]
         save_config(config)
         return {"ok": True, "added": args.name, "config_path": CONFIG_PATH}
+    if args.action == "remove":
+        if not args.name:
+            raise SystemExit("error: config remove needs NAME")
+        if args.name not in config["libraries"]:
+            raise SystemExit(f"error: unknown library '{args.name}'")
+        del config["libraries"][args.name]
+        if args.name in DEFAULT_CONFIG["libraries"]:
+            removed = set(config.get("removed_libraries") or [])
+            removed.add(args.name)
+            config["removed_libraries"] = sorted(removed)
+        if config.get("default_library") == args.name:
+            config["default_library"] = next(iter(config["libraries"]), None)
+        save_config(config)
+        return {"ok": True, "removed": args.name}
     if args.action == "set-default":
+        if not args.name:
+            raise SystemExit("error: config set-default needs NAME")
         if args.name not in config["libraries"]:
             raise SystemExit(f"error: unknown library '{args.name}'")
         config["default_library"] = args.name
         save_config(config)
         return {"ok": True, "default_library": args.name}
+    if args.action == "set-branch":
+        if not args.name:
+            raise SystemExit("error: config set-branch needs BRANCH (or 'none' to clear)")
+        val = None if args.name.strip().lower() in ("none", "null", "") else args.name.strip()
+        if args.lib:
+            lib_name, _ = resolve_lib(config, args.lib)
+            if val is None:
+                config["libraries"][lib_name].pop("default_branch", None)
+            else:
+                config["libraries"][lib_name]["default_branch"] = val
+            save_config(config)
+            return {"ok": True, "library": lib_name, "default_branch": val}
+        config["default_branch"] = val
+        save_config(config)
+        return {"ok": True, "default_branch": val}
     raise SystemExit("error: unknown config action")
 
 
@@ -595,14 +791,19 @@ def emit(data, pretty):
 
 
 def main(argv=None):
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--lib", help="library key (default: config default)")
-    common.add_argument("--pretty", action="store_true", help="human-readable JSON")
-    parser = argparse.ArgumentParser(prog="bibcli", description="BiblioCommons library catalog CLI", parents=[common])
+    root_common = argparse.ArgumentParser(add_help=False)
+    root_common.add_argument("--lib", default=None, help="library key (default: config default)")
+    root_common.add_argument("--pretty", action="store_true", default=False, help="human-readable JSON")
+
+    sub_common = argparse.ArgumentParser(add_help=False)
+    sub_common.add_argument("--lib", default=argparse.SUPPRESS, help="library key (default: config default)")
+    sub_common.add_argument("--pretty", action="store_true", default=argparse.SUPPRESS, help="human-readable JSON")
+
+    parser = argparse.ArgumentParser(prog="bibcli", description="BiblioCommons library catalog CLI", parents=[root_common])
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_search = sub.add_parser("search", parents=[common], help="search the catalog")
+    p_search = sub.add_parser("search", parents=[sub_common], help="search the catalog")
     p_search.add_argument("query")
     p_search.add_argument("--search-type", choices=SEARCH_TYPES, default="smart")
     p_search.add_argument("--branch", help="filter by branch name or code")
@@ -612,50 +813,49 @@ def main(argv=None):
     p_search.add_argument("--no-availability", action="store_true")
     p_search.set_defaults(func=cmd_search)
 
-    p_status = sub.add_parser("status", parents=[common], help="availability for a record")
+    p_status = sub.add_parser("status", parents=[sub_common], help="availability for a record")
     p_status.add_argument("record", nargs="+", help="one or more record/metadata ids, space- or comma-separated, e.g. S163C2272584")
     p_status.set_defaults(func=cmd_status)
 
-    p_details = sub.add_parser("details", parents=[common], help="full record details (description, subjects, series, ISBNs)")
+    p_details = sub.add_parser("details", parents=[sub_common], help="full record details (description, subjects, series, ISBNs)")
     p_details.add_argument("ids", nargs="+", help="one or more record ids, space- or comma-separated, e.g. S163C2272584 S163C2475461")
     p_details.set_defaults(func=cmd_details)
 
-    p_branches = sub.add_parser("branches", parents=[common], help="list branches")
+    p_branches = sub.add_parser("branches", parents=[sub_common], help="list branches")
     p_branches.set_defaults(func=cmd_branches)
 
-    p_config = sub.add_parser("config", parents=[common], help="manage library registry")
-    p_config.add_argument("action", choices=["show", "add", "set-default"])
+    p_config = sub.add_parser("config", parents=[sub_common], help="manage library registry")
+    p_config.add_argument("action", choices=["show", "add", "remove", "set-default", "set-branch"])
     p_config.add_argument("name", nargs="?")
     p_config.add_argument("--host")
+    p_config.add_argument("--slug", help="optional BiblioCommons gateway slug (defaults to host subdomain)")
     p_config.add_argument("--display", help="human name for the library")
     p_config.set_defaults(func=cmd_config)
 
-    acc = argparse.ArgumentParser(add_help=False)
-
-    p_login = sub.add_parser("login", parents=[common], help="store session for account commands (env: BIBLI_BARCODE, BIBLI_PIN)")
+    p_login = sub.add_parser("login", parents=[sub_common], help="store session for account commands (env: BIBLI_BARCODE, BIBLI_PIN)")
     p_login.set_defaults(func=cmd_login)
 
-    p_logout = sub.add_parser("logout", parents=[common], help="clear cached session")
+    p_logout = sub.add_parser("logout", parents=[sub_common], help="clear cached session")
     p_logout.set_defaults(func=cmd_logout)
 
-    p_checkouts = sub.add_parser("checkouts", parents=[common, acc], help="list current checkouts")
+    p_checkouts = sub.add_parser("checkouts", parents=[sub_common], help="list current checkouts")
     p_checkouts.set_defaults(func=cmd_checkouts)
 
-    p_renew = sub.add_parser("renew", parents=[common, acc], help="renew checkouts by id")
-    p_renew.add_argument("ids", help="comma-separated checkout ids")
+    p_renew = sub.add_parser("renew", parents=[sub_common], help="renew checkouts by id")
+    p_renew.add_argument("ids", nargs="+", help="one or more checkout ids, space- or comma-separated")
     p_renew.set_defaults(func=cmd_renew)
 
-    p_holds = sub.add_parser("holds", parents=[common, acc], help="list current holds")
+    p_holds = sub.add_parser("holds", parents=[sub_common], help="list current holds")
     p_holds.set_defaults(func=cmd_holds)
 
-    p_hold = sub.add_parser("hold", parents=[common, acc], help="place a hold on a record")
+    p_hold = sub.add_parser("hold", parents=[sub_common], help="place a hold on a record")
     p_hold.add_argument("record", help="record/metadata id, e.g. S163C2272584")
-    p_hold.add_argument("--branch", help="pickup branch name or code")
+    p_hold.add_argument("--branch", help="pickup branch name or code (optional for DIGITAL or if default_branch is set)")
     p_hold.add_argument("--material-type", choices=["PHYSICAL", "DIGITAL"], default="PHYSICAL")
     p_hold.set_defaults(func=cmd_hold)
 
-    p_cancel = sub.add_parser("cancel", parents=[common, acc], help="cancel holds by id")
-    p_cancel.add_argument("ids", help="comma-separated hold ids")
+    p_cancel = sub.add_parser("cancel", parents=[sub_common], help="cancel holds by id")
+    p_cancel.add_argument("ids", nargs="+", help="one or more hold ids, space- or comma-separated")
     p_cancel.set_defaults(func=cmd_hold_cancel)
 
     args = parser.parse_args(argv)
@@ -663,7 +863,9 @@ def main(argv=None):
     try:
         result = args.func(args, config)
     except requests.exceptions.HTTPError as e:
-        raise SystemExit(f"error: HTTP {e.response.status_code} from {e.response.url}")
+        code = e.response.status_code if e.response is not None else "unknown"
+        url = e.response.url if e.response is not None else "unknown"
+        raise SystemExit(f"error: HTTP {code} from {url}")
     except requests.exceptions.RequestException as e:
         raise SystemExit(f"error: {e}")
     emit(result, args.pretty)

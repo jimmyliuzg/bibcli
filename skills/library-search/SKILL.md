@@ -16,7 +16,7 @@ pip install requests
 
 ## Commands
 
-**Do NOT use `--pretty` in scripts or agent workflows.** It outputs human-readable text that is harder to parse programmatically. Always use the default JSON output and parse with `jq`, `python -c`, or similar.
+**Do NOT use `--pretty` in scripts or agent workflows.** It emits indented multi-line JSON that wastes tokens. Always use the default compact JSON output and parse with `jq`, `python -c`, or similar.
 
 ```bash
 # Search (JSON out). Exact match is always the first result.
@@ -36,8 +36,9 @@ bibcli search "dune" --format ebook
 # Page 2 of results (10 per page; --size N controls page size)
 bibcli search "dune" --page 2
 
-# Availability for a specific record
+# Availability for one or more records (space- or comma-separated)
 bibcli status S163C2272584 --lib aclibrary
+bibcli status S163C2272584 S163C2475461 --lib aclibrary
 
 # Full record details — description, subjects, series, ISBNs, edition (one or many)
 bibcli details S163C2272584,S163C2475461 --lib aclibrary

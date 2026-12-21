@@ -41,12 +41,23 @@ assert d['count']>=1
 print('ok:', d['count'], 'results, branch facet FRM')
 "
 
-echo "== sfpl cross-library =="
-"$BIN" search dune --lib sfpl --size 1 | python3 -c "
+echo "== sfpl cross-library (including global --lib before subcommand) =="
+"$BIN" --lib sfpl search dune --size 1 | python3 -c "
 import json,sys
 d=json.load(sys.stdin)
-assert d['library']=='sfpl'
+assert d['library']=='sfpl', d
+assert 'availability' in d['results'][0] and 'error' not in d['results'][0]['availability'], d['results'][0]
 print('ok: sfpl', d['count'], 'results,', d['results'][0]['title'])
+"
+
+echo "== cpl gateway slug (chipublib) availability =="
+"$BIN" search dune --lib cpl --size 1 | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+assert d['library']=='cpl', d
+av=d['results'][0]['availability']
+assert 'error' not in av and av.get('status') is not None, av
+print('ok: cpl availability', av['status'], f\"{av.get('available')}/{av.get('total')}\")
 "
 
 echo "== all bundled libraries reachable =="
@@ -61,13 +72,13 @@ print('ok: $lib', d['pagination']['count'], 'results')
 done
 
 echo "== pagination (page 2 differs) =="
-p1=$("$BIN" search dune --size 5 --no-availability | python3 -c "
+p1=$("$BIN" search dune --lib aclibrary --size 5 --no-availability | python3 -c "
 import json,sys
 d=json.load(sys.stdin)
 assert d['pagination']['page']==1 and len(d['results'])==5
 print(d['pagination']['pages'], d['results'][0]['record_id'])
 ")
-p2=$("$BIN" search dune --size 5 --page 2 --no-availability | python3 -c "
+p2=$("$BIN" search dune --lib aclibrary --size 5 --page 2 --no-availability | python3 -c "
 import json,sys
 d=json.load(sys.stdin)
 assert d['pagination']['page']==2
@@ -79,7 +90,7 @@ pages=$(echo "$p1" | cut -d' ' -f1)
 echo "ok: page 2 of $pages, different first result"
 
 echo "== format filter =="
-"$BIN" search dune --format ebook --no-availability | python3 -c "
+"$BIN" search dune --lib aclibrary --format ebook --no-availability | python3 -c "
 import json,sys
 d=json.load(sys.stdin)
 assert d['format']=='EBOOK'

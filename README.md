@@ -64,8 +64,9 @@ bibcli search "dune" --format DVD
 # page 2 of results
 bibcli search "dune" --page 2
 
-# per-branch availability for a specific record
+# per-branch availability for one or more records
 bibcli status S163C2272584 --pretty
+bibcli status S163C2272584 S163C2475461
 
 # full record details — description, subjects, series, ISBNs (one or many)
 bibcli details S163C2272584
@@ -108,6 +109,7 @@ bibcli branches
       "format": "BK",
       "super_formats": ["BOOKS", "MODERN_FORMATS"],
       "call_number": "155.24 CLEAR",
+      "isbns": ["9780735211292", "0735211299"],
       "availability": {
         "status": "UNAVAILABLE",
         "total": 38,
@@ -136,10 +138,11 @@ export BIBLI_PIN="0000"
 bibcli login --lib aclibrary
 
 bibcli checkouts --lib aclibrary          # current checkouts + due dates
-bibcli renew 1001,1002 --lib aclibrary    # renew by checkout id
+bibcli renew 1001 1002 --lib aclibrary    # renew by checkout id (space- or comma-separated)
 bibcli holds --lib aclibrary              # current holds
-bibcli hold S163C2272584 --branch FRM --lib aclibrary   # place a hold
-bibcli cancel 5001,5002 --lib aclibrary   # cancel holds by id
+bibcli hold S163C2272584 --branch FRM --lib aclibrary   # place a physical hold
+bibcli hold S163C2475461 --material-type DIGITAL --lib aclibrary   # place a digital hold
+bibcli cancel 5001 5002 --lib aclibrary   # cancel holds by id (space- or comma-separated)
 bibcli logout --lib aclibrary             # clear cached session
 ```
 
@@ -165,15 +168,18 @@ Session is cached in `~/.config/bibcli/session.json` (chmod 600). PIN is never s
 ```bash
 bibcli config add sjpl --host sjpl.bibliocommons.com --display "San Jose Public Library"
 bibcli config set-default sjpl
+bibcli config set-branch FRM --lib aclibrary   # default pickup branch for holds
+bibcli config remove sjpl
 bibcli config show
 ```
 
 ```json
 {
   "default_library": "aclibrary",
+  "default_branch": null,
   "libraries": {
     "aclibrary":     {"name": "Alameda County Library", "host": "aclibrary.bibliocommons.com"},
-    "acl":           {"name": "Allegheny County Libraries (Carnegie Library of Pittsburgh)", "host": "acl.bibliocommons.com"},
+    "acl":           {"name": "Allegheny County Libraries", "host": "acl.bibliocommons.com"},
     "bpl":           {"name": "Boston Public Library", "host": "bpl.bibliocommons.com"},
     "christchurch":  {"name": "Christchurch City Libraries", "host": "christchurch.bibliocommons.com"},
     "cpl":           {"name": "Chicago Public Library", "host": "chipublib.bibliocommons.com"},
@@ -183,11 +189,11 @@ bibcli config show
 }
 ```
 
-To add any BiblioCommons library, look up its catalog host (`{yourlib}.bibliocommons.com`) and add one entry — search, details, and availability all come from the same platform API.
+To add any BiblioCommons library, look up its catalog host (`{yourlib}.bibliocommons.com`) and add one entry — search, details, and availability all come from the same platform API. For custom domains whose gateway slug differs from the subdomain, pass `--slug <gateway-slug>`.
 
 ## How it works
 
-Two public, unauthenticated endpoints:
+Public, unauthenticated endpoints:
 
 | Step | Endpoint |
 |---|---|
