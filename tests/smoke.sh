@@ -100,6 +100,24 @@ assert fmts <= {'EBOOK'}, fmts
 print('ok:', d['pagination']['count'], 'ebooks')
 "
 
+echo "== manifestations, sort, and facets =="
+"$BIN" search dune --lib aclibrary --size 2 --no-availability --sort published_date --language english --audience adult --available online | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+assert d['sort']=='published_date' and d['language']=='eng' and d['audience']=='adult' and d['available']=='online', d
+assert d['count'] >= 1 and d['results'][0]['manifestations'], d['results']
+print('ok:', d['count'], 'online adult eng results, first has', len(d['results'][0]['manifestations']), 'manifestations')
+"
+
+echo "== multi-library search fan-out =="
+"$BIN" search "the manager's path" --lib aclibrary,sfpl --size 1 | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+assert d['libraries']==['aclibrary','sfpl'], d
+assert len(d['summary'])==2 and set(d['results_by_library'])=={'aclibrary','sfpl'}, d
+print('ok: multi-lib summary ->', [(s['library'], s.get('status'), s.get('available'), s.get('holds_per_copy')) for s in d['summary']])
+"
+
 echo "== details (full record) =="
 "$BIN" details S163C2272584 --lib aclibrary | python3 -c "
 import json,sys

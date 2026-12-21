@@ -359,5 +359,126 @@ class TestCliAndCommands(unittest.TestCase):
             self.assertIsNone(res2["response"])
 
 
+class TestSearchExpansions(unittest.TestCase):
+    def test_facet_matchers(self):
+        self.assertEqual(bibcli.match_audience("children"), "juvenile")
+        self.assertEqual(bibcli.match_audience("YA"), "teen")
+        self.assertEqual(bibcli.match_audience("adult"), "adult")
+        with self.assertRaises(SystemExit):
+            bibcli.match_audience("unknown")
+
+        self.assertEqual(bibcli.match_language("English"), "eng")
+        self.assertEqual(bibcli.match_language("spa"), "spa")
+        self.assertEqual(bibcli.match_language("jpn"), "jpn")
+        with self.assertRaises(SystemExit):
+            bibcli.match_language("zz")
+
+        self.assertEqual(bibcli.match_fiction_type("non-fiction"), "NONFICTION")
+        self.assertEqual(bibcli.match_fiction_type("fiction"), "FICTION")
+        with self.assertRaises(SystemExit):
+            bibcli.match_fiction_type("poetry")
+
+    def test_search_exposes_manifestations_and_passes_facets_and_sort(self):
+        blob = {
+            "search": {
+                "catalogSearch": {
+                    "pagination": {"count": 1, "limit": 10, "page": 1, "pages": 1},
+                    "results": [{"representative": "R1", "manifestations": ["R1", "R2"]}],
+                }
+            },
+            "entities": {
+                "bibs": {
+                    "R1": {"briefInfo": {"title": "Dune", "format": "BK", "publicationDate": "2016", "isbns": ["111"]}},
+                    "R2": {"briefInfo": {"title": "Dune", "format": "EBOOK", "superFormats": ["ELECTRONIC_FORMATS"], "isbns": ["222"]}},
+                }
+            },
+        }
+        buf = io.StringIO()
+        with mock.patch.object(bibcli, "iso_blob", return_value=blob) as iso_m, redirect_stdout(buf):
+            bibcli.main([
+                "search", "dune", "--lib", "aclibrary", "--no-availability",
+                "--sort", "published_date", "--audience", "adult",
+                "--language", "english", "--fiction-type", "fiction",
+                "--available", "online",
+            ])
+        params = iso_m.call_args[0][2]
+        self.assertEqual(params["sort"], "published_date")
+        self.assertEqual(params["f_AUDIENCE"], "adult")
+        self.assertEqual(params["f_PRIMARY_LANGUAGE"], "eng")
+        self.assertEqual(params["f_FICTION_TYPE"], "FICTION")
+        self.assertEqual(params["f_STATUS"], "_online_")
+
+        data = json.loads(buf.getvalue())
+        self.assertIsNone(data["branch"])
+        self.assertEqual(data["available"], "online")
+        self.assertEqual(data["sort"], "published_date")
+        self.assertEqual(data["language"], "eng")
+        self.assertEqual(data["results"][0]["publication_date"], "2016")
+        manifs = data["results"][0]["manifestations"]
+        self.assertEqual([m["record_id"] for m in manifs], ["R1", "R2"])
+        self.assertEqual(manifs[1]["format"], "EBOOK")
+
+    def test_branch_and_available_conflict(self):
+        with self.assertRaises(SystemExit) as cm:
+            bibcli.main(["search", "dune", "--branch", "FRM", "--available", "online"])
+        self.assertIn("cannot be used together", str(cm.exception))
+
+    def test_multi_library_search_ranks_summary_and_isolates_errors(self):
+        def fake_iso(host, path, params):
+            if host.startswith("bpl"):
+                raise requests.exceptions.Timeout("timed out")
+            rid = "A1" if host.startswith("aclibrary") else "S1"
+            return {
+                "search": {
+                    "catalogSearch": {
+                        "pagination": {"count": 1, "limit": 1, "page": 1, "pages": 1},
+                        "results": [{"representative": rid, "manifestations": [rid]}],
+                    }
+                },
+                "entities": {"bibs": {rid: {"briefInfo": {"title": "Dune", "format": "BK"}}}},
+            }
+
+        def fake_avail(lib, rid):
+            if rid == "A1":
+                return {"status": "UNAVAILABLE", "total": 4, "available": 0, "held": 8, "holds_per_copy": 2.0, "copies": [], "digital": [], "digital_links": []}
+            return {"status": "AVAILABLE", "total": 5, "available": 3, "held": 0, "holds_per_copy": 0.0, "copies": [], "digital": [], "digital_links": []}
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(bibcli, "iso_blob", side_effect=fake_iso),
+            mock.patch.object(bibcli, "availability", side_effect=fake_avail),
+            redirect_stdout(buf),
+        ):
+            bibcli.main(["search", "dune", "--lib", "aclibrary,sfpl,bpl", "--size", "1"])
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["libraries"], ["aclibrary", "sfpl", "bpl"])
+        self.assertEqual([s["library"] for s in data["summary"]], ["sfpl", "aclibrary", "bpl"])
+        self.assertEqual(data["summary"][0]["available"], 3)
+        self.assertEqual(data["summary"][1]["holds_per_copy"], 2.0)
+        self.assertIn("timed out", data["summary"][2]["error"])
+        self.assertIn("timed out", data["results_by_library"]["bpl"]["error"])
+
+    def test_multi_library_rejects_branch_and_non_search_commands(self):
+        with self.assertRaises(SystemExit):
+            bibcli.main(["search", "dune", "--lib", "aclibrary,sfpl", "--branch", "FRM"])
+        with self.assertRaises(SystemExit) as cm:
+            bibcli.main(["branches", "--lib", "aclibrary,sfpl"])
+        self.assertIn("only supported for `search`", str(cm.exception))
+
+    def test_availability_computes_holds_per_copy(self):
+        payload = {
+            "availability": {"digitalFormats": [], "holdings": []},
+            "entities": {
+                "availabilities": {
+                    "R1": {"status": "UNAVAILABLE", "totalCopies": 4, "availableCopies": 0, "heldCopies": 10}
+                },
+                "bibItems": {},
+            },
+        }
+        with mock.patch.object(bibcli, "get_json", return_value=_make_response(200, json_data=payload)):
+            res = bibcli.availability({"host": "aclibrary.bibliocommons.com"}, "R1")
+        self.assertEqual(res["holds_per_copy"], 2.5)
+
+
 if __name__ == "__main__":
     unittest.main()

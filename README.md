@@ -14,8 +14,10 @@ JSON by default, so agents can call it and reason over the result. `--pretty` fo
 
 ## Features
 
-- **Search** — smart, title, author, subject, or keyword; ISBN works too
-- **Availability** — per-copy branch, call number, due date, and status (`CHECK SHELF` / `Checked out` / `ON HOLDSHELF`)
+- **Search** — smart, title, author, subject, keyword, series, or tag; ISBN works too; grouped `manifestations` surface print, e-book, and audiobook editions together
+- **Rich filtering & sorting** — `--format`, `--branch`, `--available online|physical`, `--language`, `--audience`, `--fiction-type`, and `--sort`
+- **Multi-library fan-out** — search across multiple libraries in parallel (`--lib aclibrary,sfpl` or `--all-libs`) with a ranked availability / hold-queue summary
+- **Availability** — per-copy branch, call number, due date, `holds_per_copy`, and status (`CHECK SHELF` / `Checked out` / `ON HOLDSHELF`)
 - **Details** — full record metadata (description, subjects, series, ISBNs, edition, audience) for one or many records
 - **Branch filter** — `--branch` shows only titles with an available copy at that branch
 - **Digital formats** — e-book / e-audiobook surface with provider links (e.g. OverDrive)
@@ -61,6 +63,13 @@ bibcli search "dune" --format ebook
 # only DVDs
 bibcli search "dune" --format DVD
 
+# English adult fiction available online right now, newest first
+bibcli search "dune" --language english --audience adult --fiction-type fiction --available online --sort published_date
+
+# compare availability and hold queues across multiple libraries in parallel
+bibcli search "the manager's path" --lib aclibrary,sfpl --size 1
+bibcli search "atomic habits" --all-libs --size 1
+
 # page 2 of results
 bibcli search "dune" --page 2
 
@@ -80,10 +89,16 @@ bibcli branches
 
 | Flag | Default | Description |
 |---|---|---|
-| `--lib` | config default | library key (`aclibrary`, `bpl`, `cpl`, `epl`, `christchurch`, `acl`, `sfpl`, ...) |
-| `--search-type` | `smart` | `smart`, `title`, `author`, `subject`, `keyword` |
-| `--branch` | — | branch name or code; filters to titles available there |
+| `--lib` | config default | library key (`aclibrary`, `bpl`, `cpl`, `epl`, `christchurch`, `acl`, `sfpl`, ...); comma-separated list supported for `search` |
+| `--all-libs` | off | search across all configured libraries in parallel (`search` only) |
+| `--search-type` | `smart` | `smart`, `title`, `author`, `subject`, `keyword`, `series`, `tag` |
+| `--branch` | — | branch name or code; filters to titles available there (single-library only) |
+| `--available` | — | filter to titles available now: `online` or `physical` |
 | `--format` | — | format filter: `book`, `e-book`, `audiobook`, `e-audiobook`, `dvd`, `blu-ray`, `graphic-novel`, `large-print`, `picture-book`, `board-book`, `easy-reader`, `magazine`, `music`, `braille`, or a raw code (`BK`, `DVD`, `EBOOK`, ...) |
+| `--sort` | — | `relevancy`, `newly_acquired`, `published_date`, `title`, `author`, `ugc_rating` |
+| `--audience` | — | `adult`, `teen` (`ya`), or `juvenile` (`children`/`kids`) |
+| `--language` | — | language name (`english`, `spanish`, `french`, ...) or 3-letter ISO 639-2 code (`eng`, `spa`, ...) |
+| `--fiction-type` | — | `fiction` or `nonfiction` |
 | `--page` | `1` | results page (default 10 per page) |
 | `--size` | `10` | results per page |
 | `--no-availability` | off | skip availability lookups (faster bulk search) |
@@ -222,6 +237,7 @@ No session, no cookies, no auth for any of it. Availability reflects live circul
 - [x] `details` — description, subjects, series, ISBNs for one/many records
 - [x] Digital provider links (OverDrive) in availability output
 - [x] Retry with backoff on 429/5xx and transient network errors
+- [x] Grouped `manifestations`, sorting/facets (`--sort`, `--language`, `--audience`, `--fiction-type`, `--available`), and multi-library search fan-out (`--lib a,b` / `--all-libs`)
 
 ## License
 

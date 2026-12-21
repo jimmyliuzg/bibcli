@@ -59,7 +59,51 @@ DEFAULT_CONFIG = {
 
 CONFIG_PATH = os.path.expanduser("~/.config/bibcli/libraries.json")
 SESSION_PATH = os.path.expanduser("~/.config/bibcli/session.json")
-SEARCH_TYPES = ("smart", "title", "author", "subject", "keyword")
+SEARCH_TYPES = ("smart", "title", "author", "subject", "keyword", "series", "tag")
+SORT_BYS = ("relevancy", "newly_acquired", "title", "author", "published_date", "ugc_rating")
+AUDIENCE_NAMES = {
+    "adult": "adult",
+    "adults": "adult",
+    "teen": "teen",
+    "teens": "teen",
+    "ya": "teen",
+    "young-adult": "teen",
+    "juvenile": "juvenile",
+    "children": "juvenile",
+    "child": "juvenile",
+    "kids": "juvenile",
+}
+LANGUAGE_NAMES = {
+    "english": "eng",
+    "spanish": "spa",
+    "french": "fre",
+    "chinese": "chi",
+    "japanese": "jpn",
+    "korean": "kor",
+    "german": "ger",
+    "russian": "rus",
+    "italian": "ita",
+    "portuguese": "por",
+    "arabic": "ara",
+    "vietnamese": "vie",
+    "hindi": "hin",
+    "tagalog": "tgl",
+    "persian": "per",
+    "farsi": "per",
+    "polish": "pol",
+    "dutch": "dut",
+    "hebrew": "heb",
+    "thai": "tha",
+}
+FICTION_TYPES = {
+    "fiction": "FICTION",
+    "nonfiction": "NONFICTION",
+    "non-fiction": "NONFICTION",
+}
+AVAILABLE_SCOPES = {
+    "online": "_online_",
+    "physical": "_physical_",
+}
 VERSION = "0.3.0"
 RETRIES = 3
 UA = f"Mozilla/5.0 (X11; Linux x86_64) bibcli/{VERSION}"
@@ -127,6 +171,8 @@ def resolve_default_branch(config, lib):
 def resolve_lib(config, name):
     if name is None:
         name = config.get("default_library") or "aclibrary"
+    if "," in name:
+        raise SystemExit("error: comma-separated --lib is only supported for `search`")
     lib = config["libraries"].get(name)
     if lib is None:
         raise SystemExit(f"error: unknown library '{name}'. configure with `bibcli config add`")
@@ -293,6 +339,47 @@ def match_format(want):
     )
 
 
+def match_audience(want):
+    key = (want or "").strip().lower().replace("_", "-")
+    if key in AUDIENCE_NAMES:
+        return AUDIENCE_NAMES[key]
+    raise SystemExit(f"error: unknown audience '{want}'. try: adult, teen, juvenile (or children/kids)")
+
+
+def match_language(want):
+    key = (want or "").strip().lower()
+    if key in LANGUAGE_NAMES:
+        return LANGUAGE_NAMES[key]
+    if len(key) == 3 and key.isalpha():
+        return key
+    raise SystemExit(
+        f"error: unknown language '{want}'. pass a name ({', '.join(sorted(LANGUAGE_NAMES))}) "
+        f"or a 3-letter ISO 639-2 code (e.g. eng, spa, fre, chi)"
+    )
+
+
+def match_fiction_type(want):
+    key = (want or "").strip().lower().replace("_", "-")
+    if key in FICTION_TYPES:
+        return FICTION_TYPES[key]
+    raise SystemExit(f"error: unknown fiction type '{want}'. try: fiction, nonfiction")
+
+
+def resolve_search_libs(config, lib_arg, all_libs=False):
+    if all_libs:
+        names = list(config["libraries"].keys())
+        if not names:
+            raise SystemExit("error: no libraries configured")
+        return [resolve_lib(config, n) for n in names]
+    if lib_arg and "," in lib_arg:
+        raw_names = [x.strip() for x in lib_arg.split(",") if x.strip()]
+        if not raw_names:
+            raise SystemExit("error: empty --lib list")
+        names = list(dict.fromkeys(raw_names))
+        return [resolve_lib(config, n) for n in names]
+    return [resolve_lib(config, lib_arg)]
+
+
 def availability(lib, metadata_id):
     url = (
         f"https://gateway.bibliocommons.com/v2/libraries/{gateway_lib(lib)}"
@@ -317,11 +404,15 @@ def availability(lib, metadata_id):
             }
         )
     av = data.get("availability") or {}
+    total = agg.get("totalCopies")
+    held = agg.get("heldCopies")
+    holds_per_copy = round(held / total, 2) if (total and held is not None) else None
     result = {
         "status": agg.get("status"),
-        "total": agg.get("totalCopies"),
+        "total": total,
         "available": agg.get("availableCopies"),
-        "held": agg.get("heldCopies"),
+        "held": held,
+        "holds_per_copy": holds_per_copy,
         "copies": copies,
         "digital": [d.get("name") for d in (av.get("digitalFormats") or []) if isinstance(d, dict)],
         "digital_links": _digital_links(data),
@@ -358,35 +449,36 @@ def _digital_links(data):
     return links
 
 
-def cmd_search(args, config):
-    if args.page < 1:
-        raise SystemExit("error: --page must be >= 1")
-    if args.size < 1:
-        raise SystemExit("error: --size must be >= 1")
-    name, lib = resolve_lib(config, args.lib)
-    params = {
-        "query": args.query,
-        "searchType": args.search_type,
-        "limit": args.size,
-        "page": args.page,
-    }
+def _search_one(name, lib, args, base_params):
+    params = dict(base_params)
+    branch_code = None
     if args.branch:
         branches_raw = branches(lib)
-        code = match_branch(normalize_branches(branches_raw), args.branch)
-        params["f_STATUS"] = code
-    if args.format:
-        params["f_FORMAT"] = match_format(args.format)
+        branch_code = match_branch(normalize_branches(branches_raw), args.branch)
+        params["f_STATUS"] = branch_code
     blob = iso_blob(lib["host"], "/v2/search", params)
     cs = (blob.get("search") or {}).get("catalogSearch") or {}
     results = cs.get("results") or []
     bibs = (blob.get("entities") or {}).get("bibs") or {}
     out_results = []
     for group in results:
-        rid = (group or {}).get("representative")
+        group = group or {}
+        rid = group.get("representative")
         if not rid:
             continue
         bib = bibs.get(rid) or {}
         brief = bib.get("briefInfo") or {}
+        manifestations = []
+        for mid in group.get("manifestations") or [rid]:
+            mbib = (bibs.get(mid) or {}).get("briefInfo") or {}
+            manifestations.append({
+                "record_id": mid,
+                "format": mbib.get("format"),
+                "super_formats": mbib.get("superFormats"),
+                "publication_date": mbib.get("publicationDate"),
+                "call_number": mbib.get("callNumber"),
+                "isbns": mbib.get("isbns"),
+            })
         item = {
             "record_id": rid,
             "title": brief.get("title"),
@@ -394,8 +486,10 @@ def cmd_search(args, config):
             "authors": brief.get("authors"),
             "format": brief.get("format"),
             "super_formats": brief.get("superFormats"),
+            "publication_date": brief.get("publicationDate"),
             "call_number": brief.get("callNumber"),
             "isbns": brief.get("isbns"),
+            "manifestations": manifestations,
         }
         out_results.append(item)
     if not args.no_availability and out_results:
@@ -408,11 +502,119 @@ def cmd_search(args, config):
         "library": name,
         "query": args.query,
         "search_type": args.search_type,
-        "branch": params.get("f_STATUS"),
+        "branch": branch_code,
         "format": params.get("f_FORMAT"),
+        "sort": params.get("sort"),
+        "audience": params.get("f_AUDIENCE"),
+        "language": params.get("f_PRIMARY_LANGUAGE"),
+        "fiction_type": params.get("f_FICTION_TYPE"),
+        "available": args.available,
         "pagination": cs.get("pagination"),
         "count": len(out_results),
         "results": out_results,
+    }
+
+
+def _rank_summary_row(row):
+    if row.get("error"):
+        return (3, 0, float("inf"), float("inf"))
+    if not row.get("record_id"):
+        return (2, 0, float("inf"), float("inf"))
+    avail = row.get("available")
+    if isinstance(avail, int) and avail > 0:
+        return (0, -avail, row.get("holds_per_copy") or 0.0, row.get("held") or 0)
+    hpc = row.get("holds_per_copy")
+    held = row.get("held")
+    return (
+        1,
+        0,
+        hpc if hpc is not None else float("inf"),
+        held if held is not None else float("inf"),
+    )
+
+
+def cmd_search(args, config):
+    if args.page < 1:
+        raise SystemExit("error: --page must be >= 1")
+    if args.size < 1:
+        raise SystemExit("error: --size must be >= 1")
+    if args.branch and args.available:
+        raise SystemExit("error: --branch and --available cannot be used together")
+    targets = resolve_search_libs(config, args.lib, all_libs=args.all_libs)
+    if len(targets) > 1 and args.branch:
+        raise SystemExit("error: --branch cannot be used with multiple libraries (branch codes are library-specific)")
+    base_params = {
+        "query": args.query,
+        "searchType": args.search_type,
+        "limit": args.size,
+        "page": args.page,
+    }
+    if args.format:
+        base_params["f_FORMAT"] = match_format(args.format)
+    if args.sort:
+        base_params["sort"] = args.sort
+    if args.audience:
+        base_params["f_AUDIENCE"] = match_audience(args.audience)
+    if args.language:
+        base_params["f_PRIMARY_LANGUAGE"] = match_language(args.language)
+    if args.fiction_type:
+        base_params["f_FICTION_TYPE"] = match_fiction_type(args.fiction_type)
+    if args.available:
+        base_params["f_STATUS"] = AVAILABLE_SCOPES[args.available]
+
+    if len(targets) == 1:
+        name, lib = targets[0]
+        return _search_one(name, lib, args, base_params)
+
+    def safe_search(pair):
+        name, lib = pair
+        try:
+            return name, _search_one(name, lib, args, base_params)
+        except requests.exceptions.HTTPError as e:
+            code = e.response.status_code if e.response is not None else "unknown"
+            return name, {"library": name, "error": f"HTTP {code}", "count": 0, "results": []}
+        except (requests.exceptions.RequestException, SystemExit) as e:
+            return name, {"library": name, "error": str(e), "count": 0, "results": []}
+
+    with ThreadPoolExecutor(max_workers=min(len(targets), 8)) as pool:
+        pairs = list(pool.map(safe_search, targets))
+    by_lib = dict(pairs)
+    summary = []
+    for name, res in by_lib.items():
+        if res.get("error"):
+            summary.append({"library": name, "error": res["error"]})
+            continue
+        first = (res.get("results") or [None])[0]
+        if not first:
+            summary.append({"library": name, "record_id": None, "matches": 0})
+            continue
+        av = first.get("availability") or {}
+        summary.append({
+            "library": name,
+            "record_id": first.get("record_id"),
+            "title": first.get("title"),
+            "format": first.get("format"),
+            "manifestations_count": len(first.get("manifestations") or []),
+            "status": av.get("status"),
+            "available": av.get("available"),
+            "total": av.get("total"),
+            "held": av.get("held"),
+            "holds_per_copy": av.get("holds_per_copy"),
+        })
+    summary.sort(key=_rank_summary_row)
+    return {
+        "libraries": [name for name, _ in targets],
+        "query": args.query,
+        "search_type": args.search_type,
+        "format": base_params.get("f_FORMAT"),
+        "sort": base_params.get("sort"),
+        "audience": base_params.get("f_AUDIENCE"),
+        "language": base_params.get("f_PRIMARY_LANGUAGE"),
+        "fiction_type": base_params.get("f_FICTION_TYPE"),
+        "available": args.available,
+        "count": sum(r.get("count", 0) for r in by_lib.values()),
+        "summary": summary,
+        "results_by_library": by_lib,
     }
 
 
@@ -806,8 +1008,14 @@ def main(argv=None):
     p_search = sub.add_parser("search", parents=[sub_common], help="search the catalog")
     p_search.add_argument("query")
     p_search.add_argument("--search-type", choices=SEARCH_TYPES, default="smart")
-    p_search.add_argument("--branch", help="filter by branch name or code")
+    p_search.add_argument("--branch", help="filter by branch name or code (single-library only)")
     p_search.add_argument("--format", help="filter by format: book, e-book, audiobook, dvd, ...")
+    p_search.add_argument("--sort", choices=SORT_BYS, help="sort results (relevancy, newly_acquired, published_date, title, author, ugc_rating)")
+    p_search.add_argument("--audience", help="filter by audience: adult, teen, juvenile (or children/kids)")
+    p_search.add_argument("--language", help="filter by language name (english, spanish, ...) or 3-letter ISO 639-2 code (eng, spa, ...)")
+    p_search.add_argument("--fiction-type", help="filter by fiction or nonfiction")
+    p_search.add_argument("--available", choices=tuple(AVAILABLE_SCOPES.keys()), help="filter to titles available now (online or physical)")
+    p_search.add_argument("--all-libs", action="store_true", help="search across all configured libraries in parallel")
     p_search.add_argument("--page", type=int, default=1)
     p_search.add_argument("--size", type=int, default=10)
     p_search.add_argument("--no-availability", action="store_true")

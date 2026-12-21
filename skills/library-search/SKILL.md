@@ -33,6 +33,13 @@ bibcli search "thinking, fast and slow" --search-type title
 # music, braille — or raw codes like BK, DVD, EBOOK)
 bibcli search "dune" --format ebook
 
+# Filter by language, audience, fiction type, availability scope, or sort order
+bibcli search "dune" --language english --audience adult --available online --sort published_date
+
+# Compare availability & hold queues across multiple libraries in parallel
+bibcli search "the manager's path" --lib aclibrary,sfpl --size 1
+bibcli search "atomic habits" --all-libs --size 1
+
 # Page 2 of results (10 per page; --size N controls page size)
 bibcli search "dune" --page 2
 
@@ -46,8 +53,11 @@ bibcli details S163C2272584,S163C2475461 --lib aclibrary
 # List branches (codes + names)
 bibcli branches --lib aclibrary
 
-# Options: --lib (default from config), --size N, --page N, --no-availability,
-#          --format book|ebook|dvd|... , --search-type smart|title|author|subject|keyword
+# Options: --lib (default from config; comma-separated for search), --all-libs,
+#          --size N, --page N, --no-availability, --branch CODE, --available online|physical,
+#          --format book|ebook|dvd|..., --sort relevancy|newly_acquired|published_date|title|author|ugc_rating,
+#          --audience adult|teen|juvenile, --language english|eng|..., --fiction-type fiction|nonfiction,
+#          --search-type smart|title|author|subject|keyword|series|tag
 ```
 
 Supported libraries (default config): `aclibrary` (Alameda County), `acl` (Allegheny County / Carnegie Library of Pittsburgh), `bpl` (Boston), `christchurch` (Christchurch City Libraries), `cpl` (Chicago), `epl` (Edmonton), `sfpl` (San Francisco).
@@ -125,6 +135,9 @@ To answer "can I get this today at branch X": find the record, then check its
 - `details` returns full metadata (description, subjects, series, ISBNs) for one or more record ids — use it to judge relevance before checking availability.
 - Digital provider links (e.g. OverDrive) appear under `availability.digital_links` as `[{name, url}]`; `availability.digital` lists format names only.
 - `--branch` filters search to titles with an available copy at that branch — not "all items at this branch".
+- Each search result includes `manifestations[]` listing all grouped editions (print, ebook, audiobook, large print) from the same search call — inspect it before running a second format-filtered search.
+- Multi-library search (`--lib a,b` or `--all-libs`) returns a pre-ranked `summary[]` ordered by available copies first, then lowest `holds_per_copy`, alongside `results_by_library`.
+- `--language english` filters out transliterated or non-English editions when titles return noisy matches.
 - Digital/e-book availability appears under `availability.digital` (e.g. `OVERDRIVE_LISTEN`).
 - If a search returns nothing, try author, then `--search-type keyword`, then retitle.
 - When checking multiple books in a session, batch status calls and parse JSON together rather than printing each raw.
